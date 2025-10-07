@@ -1,0 +1,94 @@
+name: No-API Pregame Props (Playwright)
+
+on:
+  schedule:
+    - cron: "0 */3 * * *"   # runs every 3 hours
+  workflow_dispatch:        # lets you run it manually
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Playwright
+        run: |
+          npm init -y
+          npm i playwright
+          npx playwright install --with-deps chromium
+
+      - name: Write scraper
+        run: |
+          cat > scrape-props.js <<'EOF'
+          const { chromium } = require('playwright');
+
+          const WEBHOOK_URL   = process.env.WEBHOOK_URL;
+          const WEBHOOK_TOKEN = process.env.WEBHOOK_TOKEN;
+          const WEEK          = parseInt(process.env.WEEK||'6',10);
+
+          function marketKey(t=""){t=t.toLowerCase();
+            if(t.includes('pass')&&t.includes('yard'))return'player_pass_yards';
+            if(t.includes('rush')&&t.includes('yard'))return'player_rush_yards';
+            if(t.includes('rec') &&t.includes('yard'))return'player_rec_yards';
+            if(t.includes('reception'))return'player_receptions';
+            return null;}
+          const normName=s=>String(s||'').trim().replace(/\s+(Jr\.|Sr\.|III|II|IV)$/i,'').replace(/\s+/g,' ');
+          const toNum = x => { const m=String(x||'').match(/-?\d+(\.\d+)?/); return m?parseFloat(m[0]):null; };
+          const toOdds= x => { const m=String(x||'').match(/[+\-]\d{3,}/); return m?parseInt(m[0]): -110; };
+
+          (async ()=>{
+            if(!WEBHOOK_URL||!WEBHOOK_TOKEN||!WEEK){ console.error('Missing env'); process.exit(1); }
+
+            const URL = 'https://www.fantasypros.com/nfl/prop-bet-lines.php';
+            const browser = await chromium.launch({ headless: true });
+            const page = await (await browser.newContext({
+              userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125 Safari/537.36'
+            })).newPage();
+            await page.goto(URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
+            await page.waitForTimeout(4000);
+
+            const rows = await page.evaluate(()=>{
+              const out=[]; const txt=el=>(el?.innerText||'').trim();
+              document.querySelectorAll('tr[data-player-name]').forEach(tr=>{
+                const player=tr.getAttribute('data-player-name');
+                const prop  = tr.getAttribute('data-prop')||tr.getAttribute('data-prop-name')||'';
+                const line  = tr.getAttribute('data-line');
+                const book  = tr.getAttribute('data-book')||'Snapshot';
+                const odds  = tr.getAttribute('data-odds')||'-110';
+                if(player&&prop&&line) out.push({player,prop,line,odds,book});
+              });
+              return out;
+            });
+
+            await browser.close();
+
+            const parsed=[];
+            for(const r of rows){
+              const mt=marketKey(r.prop||'');
+              const line=toNum(r.line);
+              const odds=toOdds(r.odds);
+              const book=r.book||'Snapshot';
+              if(mt&&line!=null)
+                parsed.push({player:normName(r.player),market_type:mt,line_offered:line,odds_american:odds,book});
+            }
+
+            if(!parsed.length){ console.error('No props parsed'); process.exit(2); }
+
+            const res = await fetch(WEBHOOK_URL,{
+              method:'POST',
+              headers:{'Content-Type':'application/json','X-Webhook-Token':WEBHOOK_TOKEN},
+              body: JSON.stringify({week: WEEK, rows: parsed})
+            });
+            console.log('Posted:', res.status);
+            process.exit(res.ok?0:3);
+          })();
+          EOF
+
+      - name: Run scraper
+        env:
+          WEBHOOK_URL:   ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
+          WEEK:          ${{ secrets.WEEK }}
+        run: node scrape-props.js
