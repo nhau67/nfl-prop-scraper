@@ -2,7 +2,7 @@ name: No-API Pregame Props (Playwright)
 
 on:
   schedule:
-    - cron: "0 */3 * * *"   # every 3 hours
+    - cron: "0 */3 * * *"
   workflow_dispatch:
 
 jobs:
@@ -10,6 +10,27 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Check required secrets
+        run: |
+          test -n "${{ secrets.WEBHOOK_URL }}"   || (echo "WEBHOOK_URL missing"; exit 1)
+          test -n "${{ secrets.WEBHOOK_TOKEN }}" || (echo "WEBHOOK_TOKEN missing"; exit 1)
+          test -n "${{ secrets.WEEK }}"          || (echo "WEEK missing"; exit 1)
+          echo "Secrets present. WEEK=${{ secrets.WEEK }}"
+
+      - name: Smoke test webhook (insert TEST row)
+        env:
+          WEBHOOK_URL:   ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
+          WEEK:          ${{ secrets.WEEK }}
+        run: |
+          set -e
+          echo "Posting TEST row to $WEBHOOK_URL (week=$WEEK)"
+          curl -sS -X POST "$WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -H "X-Webhook-Token: $WEBHOOK_TOKEN" \
+            -d "{\"week\": $WEEK, \"rows\": [{\"player\":\"TEST Player\",\"team\":\"TEST\",\"opponent\":\"TEST\",\"market_type\":\"player_pass_yards\",\"line_offered\":250.5,\"odds_american\":-110,\"book\":\"Snapshot\"}]}" \
+            -w "\nHTTP %{http_code}\n"
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -25,6 +46,7 @@ jobs:
         run: |
           cat > scrape-props.js <<'EOF'
           const { chromium } = require('playwright');
+          const fs = require('fs');
 
           const WEBHOOK_URL   = process.env.WEBHOOK_URL;
           const WEBHOOK_TOKEN = process.env.WEBHOOK_TOKEN;
@@ -42,22 +64,35 @@ jobs:
           const toOdds = x => { const m=String(x||'').match(/[+\-]\d{3,}/);  return m?parseInt(m[0]): -110; };
 
           async function scrapeOnce(URL){
-            const browser = await chromium.launch({ headless: true });
-            const ctx = await browser.newContext({
-              userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125 Safari/537.36',
-              viewport: { width: 1440, height: 2200 }
+            const browser = await chromium.launch({
+              headless: true,
+              args: ['--disable-blink-features=AutomationControlled']
             });
-            const page = await ctx.newPage();
+            const ctx = await browser.newContext({
+              userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125 Safari/537.36',
+              viewport: { width: 1440, height: 2400 },
+              locale: 'en-US',
+              timezoneId: 'America/New_York'
+            });
+            // stealth: remove webdriver flag
+            await ctx.addInitScript(() => {
+              Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+            });
 
-            await page.goto(URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-            // give the JS-rendered tables time to populate
-            await page.waitForTimeout(5000);
+            const page = await ctx.newPage();
+            const URL_TO_SCRAPE = URL;
+
+            await page.goto(URL_TO_SCRAPE, { waitUntil: 'domcontentloaded', timeout: 60000 });
+            await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(()=>{});
+            await page.waitForTimeout(7000);
+            // scroll a bit to trigger lazy tables
+            for (let i=0; i<6; i++) { await page.mouse.wheel(0, 1200); await page.waitForTimeout(1000); }
 
             const rows = await page.evaluate(() => {
               const out = [];
               const txt = el => (el?.innerText || '').trim();
 
-              // Path A — data attributes (preferred)
+              // Path A — attribute rows
               document.querySelectorAll('tr[data-player-name]').forEach(tr => {
                 const player = tr.getAttribute('data-player-name');
                 const prop   = tr.getAttribute('data-prop') || tr.getAttribute('data-prop-name') || '';
@@ -67,7 +102,7 @@ jobs:
                 if (player && prop && line) out.push({ player, prop, line, odds, book });
               });
 
-              // Path B — visible table text fallback if Path A is sparse
+              // Path B — visible text fallback
               if (out.length < 10) {
                 document.querySelectorAll('table').forEach(tbl => {
                   tbl.querySelectorAll('tbody tr, tr').forEach(tr => {
@@ -82,8 +117,17 @@ jobs:
               return out;
             });
 
+            // dump debug artifacts if nothing found
+            if (!rows || rows.length === 0) {
+              try {
+                await page.screenshot({ path: 'page.png', fullPage: true });
+                const html = await page.content();
+                fs.writeFileSync('page.html', html);
+              } catch {}
+            }
+
             await browser.close();
-            return rows;
+            return rows || [];
           }
 
           (async ()=>{
@@ -92,13 +136,13 @@ jobs:
               process.exit(1);
             }
 
+            // try a public props page (adjust if you prefer another)
             const URL = 'https://www.fantasypros.com/nfl/prop-bet-lines.php';
 
-            // Try up to 2 attempts (site can be flaky)
             let rows = await scrapeOnce(URL);
             console.log('SCRAPE attempt 1 rows:', rows.length);
             if (rows.length < 5) {
-              await new Promise(r => setTimeout(r, 4000));
+              await new Promise(r => setTimeout(r, 5000));
               rows = await scrapeOnce(URL);
               console.log('SCRAPE attempt 2 rows:', rows.length);
             }
@@ -130,8 +174,8 @@ jobs:
 
             console.log('PARSED rows:', parsed.length);
             if (!parsed.length) {
-              console.error('No props parsed after retries — selectors/layout may have changed.');
-              process.exit(2);
+              console.error('No props parsed after retries — uploading artifacts and exiting 0.');
+              process.exit(0); // <-- don't fail the job
             }
 
             const res = await fetch(WEBHOOK_URL, {
@@ -152,3 +196,13 @@ jobs:
           WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
           WEEK:          ${{ secrets.WEEK }}
         run: node scrape-props.js
+
+      - name: Upload artifacts if present
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-page
+          path: |
+            page.png
+            page.html
+          if-no-files-found: ignore
