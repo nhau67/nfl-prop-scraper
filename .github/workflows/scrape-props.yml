@@ -2,18 +2,20 @@ name: No-API Pregame Props (Playwright)
 
 on:
   schedule:
-    - cron: "0 */3 * * *"   # runs every 3 hours
-  workflow_dispatch:        # lets you run it manually
+    - cron: "0 */3 * * *"   # every 3 hours
+  workflow_dispatch:
 
 jobs:
   scrape:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/setup-node@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
         with:
           node-version: 20
 
-      - name: Install Playwright
+      - name: Install Playwright (Chromium + deps)
         run: |
           npm init -y
           npm i playwright
@@ -26,63 +28,121 @@ jobs:
 
           const WEBHOOK_URL   = process.env.WEBHOOK_URL;
           const WEBHOOK_TOKEN = process.env.WEBHOOK_TOKEN;
-          const WEEK          = parseInt(process.env.WEEK||'6',10);
+          const WEEK          = parseInt(process.env.WEEK || '6', 10);
 
-          function marketKey(t=""){t=t.toLowerCase();
-            if(t.includes('pass')&&t.includes('yard'))return'player_pass_yards';
-            if(t.includes('rush')&&t.includes('yard'))return'player_rush_yards';
-            if(t.includes('rec') &&t.includes('yard'))return'player_rec_yards';
-            if(t.includes('reception'))return'player_receptions';
-            return null;}
-          const normName=s=>String(s||'').trim().replace(/\s+(Jr\.|Sr\.|III|II|IV)$/i,'').replace(/\s+/g,' ');
-          const toNum = x => { const m=String(x||'').match(/-?\d+(\.\d+)?/); return m?parseFloat(m[0]):null; };
-          const toOdds= x => { const m=String(x||'').match(/[+\-]\d{3,}/); return m?parseInt(m[0]): -110; };
+          function marketKey(t=""){ t=t.toLowerCase();
+            if(t.includes('pass')&&t.includes('yard')) return 'player_pass_yards';
+            if(t.includes('rush')&&t.includes('yard')) return 'player_rush_yards';
+            if(t.includes('rec') &&t.includes('yard')) return 'player_rec_yards';
+            if(t.includes('reception'))               return 'player_receptions';
+            return null;
+          }
+          const normName = s => String(s||'').trim().replace(/\s+(Jr\.|Sr\.|III|II|IV)$/i,'').replace(/\s+/g,' ');
+          const toNum  = x => { const m=String(x||'').match(/-?\d+(\.\d+)?/); return m?parseFloat(m[0]):null; };
+          const toOdds = x => { const m=String(x||'').match(/[+\-]\d{3,}/);  return m?parseInt(m[0]): -110; };
 
-          (async ()=>{
-            if(!WEBHOOK_URL||!WEBHOOK_TOKEN||!WEEK){ console.error('Missing env'); process.exit(1); }
-
-            const URL = 'https://www.fantasypros.com/nfl/prop-bet-lines.php';
+          async function scrapeOnce(URL){
             const browser = await chromium.launch({ headless: true });
-            const page = await (await browser.newContext({
-              userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125 Safari/537.36'
-            })).newPage();
-            await page.goto(URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
-            await page.waitForTimeout(4000);
+            const ctx = await browser.newContext({
+              userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125 Safari/537.36',
+              viewport: { width: 1440, height: 2200 }
+            });
+            const page = await ctx.newPage();
 
-            const rows = await page.evaluate(()=>{
-              const out=[]; const txt=el=>(el?.innerText||'').trim();
-              document.querySelectorAll('tr[data-player-name]').forEach(tr=>{
-                const player=tr.getAttribute('data-player-name');
-                const prop  = tr.getAttribute('data-prop')||tr.getAttribute('data-prop-name')||'';
-                const line  = tr.getAttribute('data-line');
-                const book  = tr.getAttribute('data-book')||'Snapshot';
-                const odds  = tr.getAttribute('data-odds')||'-110';
-                if(player&&prop&&line) out.push({player,prop,line,odds,book});
+            await page.goto(URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+            // give the JS-rendered tables time to populate
+            await page.waitForTimeout(5000);
+
+            const rows = await page.evaluate(() => {
+              const out = [];
+              const txt = el => (el?.innerText || '').trim();
+
+              // Path A — data attributes (preferred)
+              document.querySelectorAll('tr[data-player-name]').forEach(tr => {
+                const player = tr.getAttribute('data-player-name');
+                const prop   = tr.getAttribute('data-prop') || tr.getAttribute('data-prop-name') || '';
+                const line   = tr.getAttribute('data-line');
+                const book   = tr.getAttribute('data-book') || 'Snapshot';
+                const odds   = tr.getAttribute('data-odds') || '-110';
+                if (player && prop && line) out.push({ player, prop, line, odds, book });
               });
+
+              // Path B — visible table text fallback if Path A is sparse
+              if (out.length < 10) {
+                document.querySelectorAll('table').forEach(tbl => {
+                  tbl.querySelectorAll('tbody tr, tr').forEach(tr => {
+                    const cells = [...tr.querySelectorAll('td')].map(txt);
+                    if (cells.length >= 3) {
+                      const rowText = cells.join(' | ');
+                      if (/\d{2,3}(\.\d+)?/.test(rowText)) out.push({ rowText });
+                    }
+                  });
+                });
+              }
               return out;
             });
 
             await browser.close();
+            return rows;
+          }
 
-            const parsed=[];
-            for(const r of rows){
-              const mt=marketKey(r.prop||'');
-              const line=toNum(r.line);
-              const odds=toOdds(r.odds);
-              const book=r.book||'Snapshot';
-              if(mt&&line!=null)
-                parsed.push({player:normName(r.player),market_type:mt,line_offered:line,odds_american:odds,book});
+          (async ()=>{
+            if(!WEBHOOK_URL||!WEBHOOK_TOKEN||!WEEK){
+              console.error('Missing env WEBHOOK_URL / WEBHOOK_TOKEN / WEEK');
+              process.exit(1);
             }
 
-            if(!parsed.length){ console.error('No props parsed'); process.exit(2); }
+            const URL = 'https://www.fantasypros.com/nfl/prop-bet-lines.php';
 
-            const res = await fetch(WEBHOOK_URL,{
-              method:'POST',
-              headers:{'Content-Type':'application/json','X-Webhook-Token':WEBHOOK_TOKEN},
-              body: JSON.stringify({week: WEEK, rows: parsed})
+            // Try up to 2 attempts (site can be flaky)
+            let rows = await scrapeOnce(URL);
+            console.log('SCRAPE attempt 1 rows:', rows.length);
+            if (rows.length < 5) {
+              await new Promise(r => setTimeout(r, 4000));
+              rows = await scrapeOnce(URL);
+              console.log('SCRAPE attempt 2 rows:', rows.length);
+            }
+
+            const parsed = [];
+            for (const r of rows) {
+              if (r.player) {
+                const mt   = marketKey(r.prop || '');
+                const line = toNum(r.line);
+                const odds = toOdds(r.odds);
+                const book = r.book || 'Snapshot';
+                if (mt && line != null) parsed.push({
+                  player: normName(r.player),
+                  market_type: mt,
+                  line_offered: line,
+                  odds_american: odds,
+                  book
+                });
+              } else if (r.rowText) {
+                const player = normName(r.rowText.split('|')[0] || '');
+                const mt     = marketKey(r.rowText);
+                const line   = toNum(r.rowText);
+                const odds   = toOdds(r.rowText);
+                const bm     = r.rowText.match(/DraftKings|FanDuel|BetMGM|Caesars|Bet365|PointsBet/i);
+                const book   = bm ? bm[0] : 'Snapshot';
+                if (player && mt && line != null) parsed.push({ player, market_type: mt, line_offered: line, odds_american: odds, book });
+              }
+            }
+
+            console.log('PARSED rows:', parsed.length);
+            if (!parsed.length) {
+              console.error('No props parsed after retries — selectors/layout may have changed.');
+              process.exit(2);
+            }
+
+            const res = await fetch(WEBHOOK_URL, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'X-Webhook-Token': WEBHOOK_TOKEN },
+              body: JSON.stringify({ week: WEEK, rows: parsed })
             });
-            console.log('Posted:', res.status);
-            process.exit(res.ok?0:3);
+
+            const text = await res.text();
+            console.log('WEBHOOK status:', res.status, text.slice(0, 200));
+            process.exit(res.ok ? 0 : 3);
           })();
           EOF
 
