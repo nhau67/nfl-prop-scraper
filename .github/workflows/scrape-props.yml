@@ -39,15 +39,66 @@ jobs:
           const WEEK          = parseInt(process.env.WEEK || '6', 10);
 
           function marketKey(t=""){ t=t.toLowerCase();
-            if(t.includes('pass')&&t.includes('yard')) return 'player_pass_yards';
-            if(t.includes('rush')&&t.includes('yard')) return 'player_rush_yards';
-            if(t.includes('rec') &&t.includes('yard')) return 'player_rec_yards';
-            if(t.includes('reception'))               return 'player_receptions';
+            if (t.includes('pass') && t.includes('yard')) return 'player_pass_yards';
+            if (t.includes('rush') && t.includes('yard')) return 'player_rush_yards';
+            if (t.includes('rec')  && t.includes('yard')) return 'player_rec_yards';
+            if (t.includes('reception'))                  return 'player_receptions';
             return null;
           }
           const normName = s => String(s||'').trim().replace(/\s+(Jr\.|Sr\.|III|II|IV)$/i,'').replace(/\s+/g,' ');
-          const toNum  = x => { const m=String(x||'').match(/-?\d+(\.\d+)?/); return m?parseFloat(m[0]):null; };
-          const toOdds = x => { const m=String(x||'').match(/[+\-]\d{3,}/);  return m?parseInt(m[0]): -110; };
+          const toNum  = x => { const m=String(x||'').match(/-?\d+(\.\d+)?/); return m ? parseFloat(m[0]) : null; };
+          const toOdds = x => { const m=String(x||'').match(/[+\-]\d{3,}/);  return m ? parseInt(m[0]) : -110; };
+
+          async function scrapeFantasyPros(page) {
+            // 1) Try declarative row attributes
+            const a1 = await page.$$eval('tr[data-player-name]', rows => rows.map(tr => ({
+              player: tr.getAttribute('data-player-name'),
+              prop:   tr.getAttribute('data-prop') || tr.getAttribute('data-prop-name') || '',
+              line:   tr.getAttribute('data-line'),
+              odds:   tr.getAttribute('data-odds') || '-110',
+              book:   tr.getAttribute('data-book') || 'Snapshot'
+            })));
+            if (a1 && a1.length) return a1;
+
+            // 2) Try embedded Next.js boot data
+            const nextDataEl = await page.$('#__NEXT_DATA__');
+            if (nextDataEl) {
+              try {
+                const json = JSON.parse(await nextDataEl.textContent());
+                const found = [];
+                const walk = (node) => {
+                  if (!node) return;
+                  if (Array.isArray(node)) { node.forEach(walk); return; }
+                  if (typeof node === 'object') {
+                    const keys = Object.keys(node);
+                    const hasPlayer = keys.some(k => /player|name/i.test(k));
+                    const hasLine   = keys.some(k => /line|lines|value|total|number/i.test(k));
+                    const hasMarket = keys.some(k => /prop|market|type/i.test(k));
+                    if (hasPlayer && hasLine && hasMarket) {
+                      const player = String(node.player?.name || node.player || node.name || '').trim();
+                      const prop   = String(node.market || node.prop || node.type || '').trim();
+                      const line   = node.line ?? node.value ?? node.total ?? null;
+                      const odds   = node.odds ?? node.price ?? node.american ?? -110;
+                      const book   = node.book || node.sportsbook || 'Snapshot';
+                      if (player && (prop || line!=null)) found.push({ player, prop, line, odds, book });
+                    }
+                    for (const k of keys) walk(node[k]);
+                  }
+                };
+                walk(json);
+                if (found.length) return found;
+              } catch {}
+            }
+
+            // 3) Fallback: parse table text rows
+            const textRows = await page.$$eval('table tr', trs =>
+              trs.map(tr => {
+                const cells = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText||'').trim());
+                return cells.join(' | ');
+              }).filter(x => x && x.includes('|'))
+            );
+            return textRows.map(rowText => ({ rowText }));
+          }
 
           async function scrapeOnce(URL){
             const browser = await chromium.launch({
@@ -66,45 +117,25 @@ jobs:
 
             const page = await ctx.newPage();
             await page.goto(URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
-            await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(()=>{});
-            await page.waitForTimeout(7000);
-            for (let i=0; i<6; i++) { await page.mouse.wheel(0, 1200); await page.waitForTimeout(1000); }
 
-            const rows = await page.evaluate(() => {
-              const out = [];
-              const txt = el => (el?.innerText || '').trim();
+            // Wait for any meaningful signal
+            await Promise.race([
+              page.waitForSelector('tr[data-player-name]', { timeout: 20000 }),
+              page.waitForSelector('#__NEXT_DATA__',       { timeout: 20000 }),
+              page.waitForLoadState('networkidle',         { timeout: 20000 }),
+            ]).catch(()=>{});
 
-              document.querySelectorAll('tr[data-player-name]').forEach(tr => {
-                const player = tr.getAttribute('data-player-name');
-                const prop   = tr.getAttribute('data-prop') || tr.getAttribute('data-prop-name') || '';
-                const line   = tr.getAttribute('data-line');
-                const book   = tr.getAttribute('data-book') || 'Snapshot';
-                const odds   = tr.getAttribute('data-odds') || '-110';
-                if (player && prop && line) out.push({ player, prop, line, odds, book });
-              });
+            // Trigger lazy content
+            for (let i=0; i<6; i++) { await page.mouse.wheel(0, 1200); await page.waitForTimeout(800); }
 
-              if (out.length < 10) {
-                document.querySelectorAll('table').forEach(tbl => {
-                  tbl.querySelectorAll('tbody tr, tr').forEach(tr => {
-                    const cells = [...tr.querySelectorAll('td')].map(txt);
-                    if (cells.length >= 3) {
-                      const rowText = cells.join(' | ');
-                      if (/\d{2,3}(\.\d+)?/.test(rowText)) out.push({ rowText });
-                    }
-                  });
-                });
-              }
-              return out;
-            });
+            const rows = await scrapeFantasyPros(page);
 
             if (!rows || rows.length === 0) {
               try {
                 await page.screenshot({ path: 'page.png', fullPage: true });
-                const html = await page.content();
-                fs.writeFileSync('page.html', html);
+                fs.writeFileSync('page.html', await page.content());
               } catch {}
             }
-
             await browser.close();
             return rows || [];
           }
@@ -146,14 +177,16 @@ jobs:
                 const odds   = toOdds(r.rowText);
                 const bm     = r.rowText.match(/DraftKings|FanDuel|BetMGM|Caesars|Bet365|PointsBet/i);
                 const book   = bm ? bm[0] : 'Snapshot';
-                if (player && mt && line != null) parsed.push({ player, market_type: mt, line_offered: line, odds_american: odds, book });
+                if (player && mt && line != null) parsed.push({
+                  player, market_type: mt, line_offered: line, odds_american: odds, book
+                });
               }
             }
 
             console.log('PARSED rows:', parsed.length);
             if (!parsed.length) {
               console.error('No props parsed after retries — uploading artifacts and exiting 0.');
-              process.exit(0); // don't fail the job
+              process.exit(0); // treat as success so schedule keeps running
             }
 
             const res = await fetch(WEBHOOK_URL, {
