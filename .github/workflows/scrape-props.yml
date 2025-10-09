@@ -2,7 +2,7 @@ name: No-API Pregame Props (Playwright)
 
 on:
   schedule:
-    - cron: "0 */3 * * *"
+    - cron: "0 */3 * * *"   # every 3 hours
   workflow_dispatch:
 
 jobs:
@@ -17,19 +17,32 @@ jobs:
           test -n "${{ secrets.WEEK }}"          || (echo "WEEK missing"; exit 1)
           echo "Secrets present. WEEK=${{ secrets.WEEK }}"
 
+      # --- PATCHED SMOKE TEST (posts exactly what Lovable expects) ---
       - name: Smoke test webhook (insert TEST row)
         env:
           WEBHOOK_URL:   ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
           WEEK:          ${{ secrets.WEEK }}
         run: |
-          set -e
-          echo "Posting TEST row to $WEBHOOK_URL (week=$WEEK)"
-          curl -sS -X POST "$WEBHOOK_URL" \
+          set -euo pipefail
+          echo "Posting TEST row to $WEBHOOK_URL (week=${WEEK:-1})"
+          RESP=$(curl -sS -w "\n%{http_code}" -X POST "$WEBHOOK_URL" \
             -H "Content-Type: application/json" \
-            -H "X-Webhook-Token: $WEBHOOK_TOKEN" \
-            -d "{\"week\": $WEEK, \"rows\": [{\"player\":\"TEST Player\",\"team\":\"TEST\",\"opponent\":\"TEST\",\"market_type\":\"player_pass_yards\",\"line_offered\":250.5,\"odds_american\":-110,\"book\":\"Snapshot\"}]}" \
-            -w "\nHTTP %{http_code}\n"
+            -H "x-webhook-token: $WEBHOOK_TOKEN" \
+            -d "{\"week\": ${WEEK:-1}, \"rows\": [ { \
+              \"player\": \"TEST Player\", \
+              \"team\": \"KC\", \
+              \"opponent\": \"DEN\", \
+              \"market_type\": \"player_pass_yards\", \
+              \"line_offered\": 250.5, \
+              \"odds_american\": -110, \
+              \"book\": \"Snapshot\" \
+            } ] }")
+          BODY=$(echo "$RESP" | head -n -1)
+          CODE=$(echo "$RESP" | tail -n1)
+          echo "HTTP $CODE"
+          echo "$BODY"
+          [ "$CODE" = "200" ]
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -74,25 +87,20 @@ jobs:
               locale: 'en-US',
               timezoneId: 'America/New_York'
             });
-            // stealth: remove webdriver flag
             await ctx.addInitScript(() => {
               Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
             });
 
             const page = await ctx.newPage();
-            const URL_TO_SCRAPE = URL;
-
-            await page.goto(URL_TO_SCRAPE, { waitUntil: 'domcontentloaded', timeout: 60000 });
+            await page.goto(URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
             await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(()=>{});
             await page.waitForTimeout(7000);
-            // scroll a bit to trigger lazy tables
             for (let i=0; i<6; i++) { await page.mouse.wheel(0, 1200); await page.waitForTimeout(1000); }
 
             const rows = await page.evaluate(() => {
               const out = [];
               const txt = el => (el?.innerText || '').trim();
 
-              // Path A — attribute rows
               document.querySelectorAll('tr[data-player-name]').forEach(tr => {
                 const player = tr.getAttribute('data-player-name');
                 const prop   = tr.getAttribute('data-prop') || tr.getAttribute('data-prop-name') || '';
@@ -102,7 +110,6 @@ jobs:
                 if (player && prop && line) out.push({ player, prop, line, odds, book });
               });
 
-              // Path B — visible text fallback
               if (out.length < 10) {
                 document.querySelectorAll('table').forEach(tbl => {
                   tbl.querySelectorAll('tbody tr, tr').forEach(tr => {
@@ -117,7 +124,6 @@ jobs:
               return out;
             });
 
-            // dump debug artifacts if nothing found
             if (!rows || rows.length === 0) {
               try {
                 await page.screenshot({ path: 'page.png', fullPage: true });
@@ -136,7 +142,6 @@ jobs:
               process.exit(1);
             }
 
-            // try a public props page (adjust if you prefer another)
             const URL = 'https://www.fantasypros.com/nfl/prop-bet-lines.php';
 
             let rows = await scrapeOnce(URL);
@@ -175,7 +180,7 @@ jobs:
             console.log('PARSED rows:', parsed.length);
             if (!parsed.length) {
               console.error('No props parsed after retries — uploading artifacts and exiting 0.');
-              process.exit(0); // <-- don't fail the job
+              process.exit(0); // don't fail the job
             }
 
             const res = await fetch(WEBHOOK_URL, {
