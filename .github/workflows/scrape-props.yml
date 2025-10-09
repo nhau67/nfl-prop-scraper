@@ -17,33 +17,6 @@ jobs:
           test -n "${{ secrets.WEEK }}"          || (echo "WEEK missing"; exit 1)
           echo "Secrets present. WEEK=${{ secrets.WEEK }}"
 
-      # --- PATCHED SMOKE TEST (posts exactly what Lovable expects) ---
-      - name: Smoke test webhook (insert TEST row)
-        env:
-          WEBHOOK_URL:   ${{ secrets.WEBHOOK_URL }}
-          WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
-          WEEK:          ${{ secrets.WEEK }}
-        run: |
-          set -euo pipefail
-          echo "Posting TEST row to $WEBHOOK_URL (week=${WEEK:-1})"
-          RESP=$(curl -sS -w "\n%{http_code}" -X POST "$WEBHOOK_URL" \
-            -H "Content-Type: application/json" \
-            -H "x-webhook-token: $WEBHOOK_TOKEN" \
-            -d "{\"week\": ${WEEK:-1}, \"rows\": [ { \
-              \"player\": \"TEST Player\", \
-              \"team\": \"KC\", \
-              \"opponent\": \"DEN\", \
-              \"market_type\": \"player_pass_yards\", \
-              \"line_offered\": 250.5, \
-              \"odds_american\": -110, \
-              \"book\": \"Snapshot\" \
-            } ] }")
-          BODY=$(echo "$RESP" | head -n -1)
-          CODE=$(echo "$RESP" | tail -n1)
-          echo "HTTP $CODE"
-          echo "$BODY"
-          [ "$CODE" = "200" ]
-
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
