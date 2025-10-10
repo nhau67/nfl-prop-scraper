@@ -42,11 +42,69 @@ jobs:
             process.exit(1);
           }
 
-          // -------- helpers
+          // ---------- NFL team aliases for robust matching ----------
+          const TEAM_ALIASES = {
+            ARI: ['ari','arizona','cardinals','arizona cardinals'],
+            ATL: ['atl','atlanta','falcons','atlanta falcons'],
+            BAL: ['bal','baltimore','ravens','baltimore ravens'],
+            BUF: ['buf','buffalo','bills','buffalo bills'],
+            CAR: ['car','carolina','panthers','carolina panthers'],
+            CHI: ['chi','chicago','bears','chicago bears'],
+            CIN: ['cin','cincinnati','bengals','cincinnati bengals'],
+            CLE: ['cle','cleveland','browns','cleveland browns'],
+            DAL: ['dal','dallas','cowboys','dallas cowboys'],
+            DEN: ['den','denver','broncos','denver broncos'],
+            DET: ['det','detroit','lions','detroit lions'],
+            GB:  ['gb','gbr','packers','green bay','green bay packers','g. bay','g bay'],
+            HOU: ['hou','houston','texans','houston texans'],
+            IND: ['ind','indianapolis','colts','indianapolis colts'],
+            JAX: ['jax','jacksonville','jaguars','jacksonville jaguars','jags'],
+            KC:  ['kc','kan city','kansas city','chiefs','kansas city chiefs'],
+            LAC: ['lac','la chargers','los angeles chargers','chargers'],
+            LAR: ['lar','la rams','los angeles rams','rams'],
+            LV:  ['lv','las vegas','raiders','las vegas raiders','oakland raiders'],
+            MIA: ['mia','miami','dolphins','miami dolphins'],
+            MIN: ['min','minnesota','vikings','minnesota vikings'],
+            NE:  ['ne','new england','patriots','new england patriots'],
+            NO:  ['no','n.o.','new orleans','saints','new orleans saints'],
+            NYG: ['nyg','new york giants','giants'],
+            NYJ: ['nyj','new york jets','jets'],
+            PHI: ['phi','philadelphia','eagles','philadelphia eagles'],
+            PIT: ['pit','pittsburgh','steelers','pittsburgh steelers'],
+            SEA: ['sea','seattle','seahawks','seattle seahawks'],
+            SF:  ['sf','s.f.','san francisco','49ers','niners','san francisco 49ers'],
+            TB:  ['tb','tampa','tampa bay','buccaneers','bucs','tampa bay buccaneers'],
+            TEN: ['ten','tennessee','titans','tennessee titans'],
+            WAS: ['was','washington','commanders','washington commanders','football team','wft']
+          };
+
+          const TEAM_SET = Object.keys(TEAM_ALIASES);
+
+          function normStr(s) {
+            return String(s || '')
+              .toLowerCase()
+              .replace(/[^a-z0-9\s]/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+          }
+
+          function matchTeamAbbrev(maybe) {
+            const t = normStr(maybe);
+            if (!t) return null;
+            for (const [abbr, aliases] of Object.entries(TEAM_ALIASES)) {
+              if (aliases.some(a => t === a || t.includes(a))) return abbr;
+            }
+            // direct three letter match attempt
+            const upper = String(maybe || '').toUpperCase().trim();
+            if (TEAM_SET.includes(upper)) return upper;
+            return null;
+          }
+
+          // -------- helpers for markets --------
           const wanted = {
-            pass: ['pass yards','passyards','pass_yards','passing yards','pass yds'],
-            rush: ['rush yards','rushyards','rush_yards','rushing yards','rush yds'],
-            recy: ['receiving yards','rec yards','rec_yards','rec yds'],
+            pass: ['pass yards','passyards','pass_yards','passing yards','pass yds','pass yd'],
+            rush: ['rush yards','rushyards','rush_yards','rushing yards','rush yds','rush yd'],
+            recy: ['receiving yards','rec yards','rec_yards','rec yds','rec yd','receiving'],
             recs: ['receptions','recs','catches']
           };
 
@@ -71,7 +129,53 @@ jobs:
             return m ? parseFloat(m[0]) : null;
           };
 
-          // -------- PrizePicks
+          // -------- ESPN schedule fetch + index --------
+          async function fetchScheduleByWeek(week) {
+            // Try a few shapes; default scoreboard returns current week if no params
+            const urls = [
+              // generic current scoreboard
+              'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard',
+              // with explicit week (regular season)
+              `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?week=${week}`
+            ];
+            for (const url of urls) {
+              try {
+                const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+                if (!r.ok) continue;
+                const json = await r.json();
+                const events = json?.events || [];
+                if (!events.length) continue;
+
+                // Build a map from team abbrev to opponent + kickoff + game_id
+                const index = {};
+                for (const ev of events) {
+                  const comp = ev?.competitions?.[0];
+                  if (!comp) continue;
+                  const date = comp?.date; // ISO kickoff
+                  const competitors = comp?.competitors || [];
+                  if (competitors.length !== 2) continue;
+
+                  // competitors carry team info like { team: { abbreviation, displayName } }
+                  const home = competitors.find(c => c.homeAway === 'home') || competitors[0];
+                  const away = competitors.find(c => c.homeAway === 'away') || competitors[1];
+                  const homeAbbr = home?.team?.abbreviation || home?.team?.shortDisplayName;
+                  const awayAbbr = away?.team?.abbreviation || away?.team?.shortDisplayName;
+                  const homeAbbrNorm = homeAbbr ? homeAbbr.toUpperCase() : null;
+                  const awayAbbrNorm = awayAbbr ? awayAbbr.toUpperCase() : null;
+
+                  if (homeAbbrNorm && awayAbbrNorm) {
+                    const gameId = `${awayAbbrNorm}@${homeAbbrNorm}-${(date || '').slice(0,10)}`;
+                    index[homeAbbrNorm] = { opponent: awayAbbrNorm, kickoff: date, game_id: gameId };
+                    index[awayAbbrNorm] = { opponent: homeAbbrNorm, kickoff: date, game_id: gameId };
+                  }
+                }
+                if (Object.keys(index).length) return index;
+              } catch {}
+            }
+            return {};
+          }
+
+          // -------- PrizePicks source --------
           async function fetchPrizePicks() {
             const urls = [
               'https://api.prizepicks.com/projections?league_id=7&per_page=1000',
@@ -87,10 +191,21 @@ jobs:
                 const included = json?.included || [];
 
                 const playersById = {};
+                const teamsByPlayerId = {};
                 for (const inc of included) {
                   const id = inc?.id || inc?.attributes?.id;
                   const name = inc?.attributes?.name || inc?.attributes?.full_name || inc?.attributes?.display_name;
-                  if (id && name) playersById[id] = name;
+                  // PrizePicks sometimes includes team strings in player attributes
+                  const teamRaw =
+                    inc?.attributes?.team ||
+                    inc?.attributes?.team_abbr ||
+                    inc?.attributes?.team_name ||
+                    inc?.attributes?.pro_team ||
+                    null;
+                  if (id && name) {
+                    playersById[id] = name;
+                    if (teamRaw) teamsByPlayerId[id] = matchTeamAbbrev(teamRaw);
+                  }
                 }
 
                 const rows = [];
@@ -111,6 +226,16 @@ jobs:
                   const line = toNum(a.line_score ?? a.value ?? a.projection ?? a.stat_value);
                   if (line == null) continue;
 
+                  // Try to get team from known fields as well
+                  const rawTeam =
+                    a?.team ??
+                    a?.team_abbr ??
+                    a?.team_name ??
+                    a?.pro_team ??
+                    null;
+
+                  const teamGuess = matchTeamAbbrev(rawTeam) || (pid ? teamsByPlayerId[pid] : null);
+
                   rows.push({
                     book: 'prizepicks',
                     player: normName(player),
@@ -119,7 +244,12 @@ jobs:
                     market_type: market,     // Schema B
                     line_offered: line,      // Schema B
                     over_odds: -110,
-                    under_odds: -110
+                    under_odds: -110,
+                    // enrichment placeholders; will be filled later if possible
+                    team: teamGuess || null,
+                    opponent: null,
+                    kickoff: null,
+                    game_id: null
                   });
                 }
                 if (rows.length) return rows;
@@ -128,7 +258,7 @@ jobs:
             return [];
           }
 
-          // -------- Underdog
+          // -------- Underdog source --------
           async function fetchUnderdog() {
             const urls = [
               'https://api.underdogfantasy.com/beta/v3/over_under_lines?sport=nfl',
@@ -157,6 +287,16 @@ jobs:
                   const line = toNum(ln?.line ?? ln?.value ?? ln?.over_under?.line);
                   if (line == null) continue;
 
+                  // attempt team from any exposed fields
+                  const rawTeam =
+                    ln?.team_abbr ||
+                    ln?.team ||
+                    ln?.participant_team ||
+                    ln?.over_under?.team ||
+                    null;
+
+                  const teamGuess = matchTeamAbbrev(rawTeam);
+
                   rows.push({
                     book: 'underdog',
                     player: normName(player),
@@ -165,7 +305,11 @@ jobs:
                     market_type: market,
                     line_offered: line,
                     over_odds: -110,
-                    under_odds: -110
+                    under_odds: -110,
+                    team: teamGuess || null,
+                    opponent: null,
+                    kickoff: null,
+                    game_id: null
                   });
                 }
                 if (rows.length) return rows;
@@ -174,7 +318,7 @@ jobs:
             return [];
           }
 
-          // -------- dedupe & send
+          // -------- dedupe --------
           function dedupe(rows) {
             const seen = new Set();
             const out = [];
@@ -188,6 +332,24 @@ jobs:
             return out;
           }
 
+          // -------- schedule enrichment --------
+          function enrichWithSchedule(rows, scheduleIndex) {
+            let filled = 0;
+            for (const r of rows) {
+              const team = r.team && r.team.toUpperCase();
+              const sched = team ? scheduleIndex[team] : null;
+              if (sched) {
+                r.opponent = sched.opponent;
+                r.kickoff  = sched.kickoff;
+                r.game_id  = sched.game_id;
+                filled++;
+              }
+            }
+            console.log(`Enrichment filled ${filled} of ${rows.length} rows with team/opponent/kickoff/game_id`);
+            return rows;
+          }
+
+          // -------- webhook posting --------
           async function postOnce(rows, label) {
             const res = await fetch(WEBHOOK_URL, {
               method: 'POST',
@@ -245,22 +407,30 @@ jobs:
 
             for (let i = 0; i < all.length; i += CHUNK) {
               const part = all.slice(i, i + CHUNK).map(format);
-              const { status, body } = await postOnce(part, `chunk ${i/CHUNK + 1}`);
+              const { status } = await postOnce(part, `chunk ${i/CHUNK + 1}`);
               if (status !== 200) throw new Error(`Webhook error ${status}`);
               await new Promise(r => setTimeout(r, 200));
             }
           }
 
+          // -------- main --------
           (async () => {
-            const pp = await fetchPrizePicks().catch(() => []);
+            const [pp, ud] = await Promise.all([
+              fetchPrizePicks().catch(() => []),
+              fetchUnderdog().catch(() => [])
+            ]);
             console.log('PrizePicks rows:', pp.length);
-
-            const ud = await fetchUnderdog().catch(() => []);
             console.log('Underdog rows:', ud.length);
 
             let all = dedupe([...pp, ...ud]);
             console.log('TOTAL parsed rows:', all.length);
 
+            // schedule enrichment
+            const scheduleIndex = await fetchScheduleByWeek(WEEK).catch(() => ({}));
+            console.log('Schedule index teams:', Object.keys(scheduleIndex).length);
+            all = enrichWithSchedule(all, scheduleIndex);
+
+            // write debug sample
             try { fs.writeFileSync('debug.json', JSON.stringify({ sample: all.slice(0, 50) }, null, 2)); } catch {}
 
             if (!all.length) {
