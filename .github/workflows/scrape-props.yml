@@ -166,7 +166,7 @@ jobs:
             for (const url of CANDIDATE_URLS) {
               const { rows, status, title } = await tryUrl(url);
               metaTried.push({ url, status, title, count: rows.length });
-              console.log(\`Tried: \${url} → status=\${status} title="\${title}" rows=\${rows.length}\`);
+              console.log('Tried: ' + url + ' -> status=' + status + ' title="' + title + '" rows=' + rows.length);
 
               // Parse immediately if anything came back
               if (rows.length) {
@@ -232,3 +232,4 @@ jobs:
             page.png
             page.html
           if-no-files-found: ignore
+
