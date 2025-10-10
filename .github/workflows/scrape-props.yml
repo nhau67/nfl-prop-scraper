@@ -440,4 +440,76 @@ jobs:
             // 1) Load authoritative roster and schedule
             const [rosterMap, scheduleIndex] = await Promise.all([
               fetchNflRoster().catch(() => new Map()),
-              fetchScheduleByWeek(WEEK).catch(() => ({}))
+              fetchScheduleByWeek(WEEK).catch(() => ({})),
+            ]);
+            console.log('Schedule index teams:', Object.keys(scheduleIndex).length);
+
+            // 2) Pull props
+            const [pp, ud] = await Promise.all([
+              fetchPrizePicks().catch(() => []),
+              fetchUnderdog().catch(() => []),
+            ]);
+            console.log('PrizePicks rows (pre-filter):', pp.length);
+            console.log('Underdog rows (pre-filter):', ud.length);
+
+            // 3) Merge, dedupe
+            let all = dedupe([...pp, ...ud]);
+            console.log('TOTAL parsed rows (pre-validate):', all.length);
+
+            // 4) Validate against roster + schedule
+            const ALLOW_ONLY_SCHEDULED = true;
+            const filtered = [];
+            let dropped = 0;
+            for (const r of all) {
+              const k = keyName(r.player);
+              const rosterHit = rosterMap.get(k);
+              if (!rosterHit) { dropped++; continue; } // not a real active NFL player
+
+              // trust roster team over scraped guess
+              const team = rosterHit.team;
+              const sched = scheduleIndex[team];
+              if (ALLOW_ONLY_SCHEDULED && !sched) { dropped++; continue; } // no game this week
+
+              r.player  = rosterHit.full; // clean canonical name
+              r.team    = team;
+              if (sched) {
+                r.opponent = sched.opponent;
+                r.kickoff  = sched.kickoff;
+                r.game_id  = sched.game_id;
+              }
+              filtered.push(r);
+            }
+            console.log(`Roster+schedule validated rows: ${filtered.length} (dropped ${dropped})`);
+
+            // 5) Debug sample
+            try { fs.writeFileSync('debug.json', JSON.stringify({ sample: filtered.slice(0, 50) }, null, 2)); } catch {}
+
+            if (!filtered.length) {
+              console.error('No valid NFL props after roster+schedule filter');
+              process.exit(0);
+            }
+
+            // 6) Schema probe + posting
+            const schema = await determineSchema(filtered[0]);
+            console.log('Using schema:', schema);
+            await postInChunks(filtered, schema);
+            console.log('All chunks posted successfully');
+          })();
+          EOF
+
+      - name: Run fetcher
+        env:
+          WEBHOOK_URL:   ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
+          WEEK:          ${{ secrets.WEEK }}
+          INPUT_WEEK:    ${{ github.event.inputs.week }}
+        run: node scrape-props.js
+
+      - name: Upload debug artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-json
+          path: debug.json
+          if-no-files-found: warn
+
