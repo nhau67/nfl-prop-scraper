@@ -55,7 +55,7 @@ jobs:
             DAL: ['dal','dallas','cowboys','dallas cowboys'],
             DEN: ['den','denver','broncos','denver broncos'],
             DET: ['det','detroit','lions','detroit lions'],
-            GB:  ['gb','gbr','packers','green bay','green bay packers','g. bay','g bay'],
+            GB:  ['gb','gbr','packers','green bay','green bay packers','g. bay','g bay','greenbay'],
             HOU: ['hou','houston','texans','houston texans'],
             IND: ['ind','indianapolis','colts','indianapolis colts'],
             JAX: ['jax','jacksonville','jaguars','jacksonville jaguars','jags'],
@@ -77,7 +77,6 @@ jobs:
             TEN: ['ten','tennessee','titans','tennessee titans'],
             WAS: ['was','washington','commanders','washington commanders','football team','wft']
           };
-
           const TEAM_SET = Object.keys(TEAM_ALIASES);
 
           function normStr(s) {
@@ -94,27 +93,44 @@ jobs:
             for (const [abbr, aliases] of Object.entries(TEAM_ALIASES)) {
               if (aliases.some(a => t === a || t.includes(a))) return abbr;
             }
-            // direct three letter match attempt
             const upper = String(maybe || '').toUpperCase().trim();
             if (TEAM_SET.includes(upper)) return upper;
             return null;
           }
 
-          // -------- helpers for markets --------
+          // -------- helpers for markets (strict) --------
           const wanted = {
-            pass: ['pass yards','passyards','pass_yards','passing yards','pass yds','pass yd'],
-            rush: ['rush yards','rushyards','rush_yards','rushing yards','rush yds','rush yd'],
-            recy: ['receiving yards','rec yards','rec_yards','rec yds','rec yd','receiving'],
+            pass: ['pass yards','passing yards','pass yds','pass yard','pass_yards'],
+            rush: ['rush yards','rushing yards','rush yds','rush yard','rush_yards'],
+            recy: ['receiving yards','rec yards','rec yds','rec_yards'],
             recs: ['receptions','recs','catches']
           };
 
+          const EXCLUDE_TOKENS = [
+            'attempt', 'longest', 'fantasy', 'fantasy score', 'combo', 'pra', 'points',
+            'td', 'touchdown', 'interception', 'tackles', 'assists', 'kicking',
+            'field goals', 'fg', 'pats', 'defense', 'sacks', 'passes defended'
+          ];
+
           function marketKey(name = '') {
             const t = String(name).toLowerCase();
+            if (EXCLUDE_TOKENS.some(x => t.includes(x))) return null;
             if (wanted.pass.some(s => t.includes(s))) return 'player_pass_yards';
             if (wanted.rush.some(s => t.includes(s))) return 'player_rush_yards';
             if (wanted.recy.some(s => t.includes(s))) return 'player_rec_yards';
             if (wanted.recs.some(s => t.includes(s))) return 'player_receptions';
             return null;
+          }
+
+          function isSaneLine(market, line) {
+            if (line == null || !isFinite(line)) return false;
+            switch (market) {
+              case 'player_pass_yards':   return line >= 50 && line <= 600;
+              case 'player_rush_yards':   return line >= 1   && line <= 200;
+              case 'player_rec_yards':    return line >= 1   && line <= 250;
+              case 'player_receptions':   return line >= 0.5 && line <= 15;
+              default: return false;
+            }
           }
 
           const normName = s => String(s || '')
@@ -131,11 +147,8 @@ jobs:
 
           // -------- ESPN schedule fetch + index --------
           async function fetchScheduleByWeek(week) {
-            // Try a few shapes; default scoreboard returns current week if no params
             const urls = [
-              // generic current scoreboard
               'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard',
-              // with explicit week (regular season)
               `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?week=${week}`
             ];
             for (const url of urls) {
@@ -146,16 +159,14 @@ jobs:
                 const events = json?.events || [];
                 if (!events.length) continue;
 
-                // Build a map from team abbrev to opponent + kickoff + game_id
                 const index = {};
                 for (const ev of events) {
                   const comp = ev?.competitions?.[0];
                   if (!comp) continue;
-                  const date = comp?.date; // ISO kickoff
+                  const date = comp?.date;
                   const competitors = comp?.competitors || [];
                   if (competitors.length !== 2) continue;
 
-                  // competitors carry team info like { team: { abbreviation, displayName } }
                   const home = competitors.find(c => c.homeAway === 'home') || competitors[0];
                   const away = competitors.find(c => c.homeAway === 'away') || competitors[1];
                   const homeAbbr = home?.team?.abbreviation || home?.team?.shortDisplayName;
@@ -175,11 +186,10 @@ jobs:
             return {};
           }
 
-          // -------- PrizePicks source --------
+          // -------- PrizePicks source (NFL-only, singles only) --------
           async function fetchPrizePicks() {
             const urls = [
               'https://api.prizepicks.com/projections?league_id=7&per_page=1000',
-              'https://api.prizepicks.com/projections?league_id=2&per_page=1000',
               'https://api.prizepicks.com/projections?per_page=1000'
             ];
             for (const url of urls) {
@@ -190,28 +200,41 @@ jobs:
                 const data = json?.data || [];
                 const included = json?.included || [];
 
+                const leagueById = {};
                 const playersById = {};
                 const teamsByPlayerId = {};
+
                 for (const inc of included) {
-                  const id = inc?.id || inc?.attributes?.id;
-                  const name = inc?.attributes?.name || inc?.attributes?.full_name || inc?.attributes?.display_name;
-                  // PrizePicks sometimes includes team strings in player attributes
-                  const teamRaw =
-                    inc?.attributes?.team ||
-                    inc?.attributes?.team_abbr ||
-                    inc?.attributes?.team_name ||
-                    inc?.attributes?.pro_team ||
-                    null;
-                  if (id && name) {
-                    playersById[id] = name;
-                    if (teamRaw) teamsByPlayerId[id] = matchTeamAbbrev(teamRaw);
+                  const type = inc?.type?.toLowerCase?.() || '';
+                  const attrs = inc?.attributes || {};
+                  if (type.includes('league') || attrs?.name) {
+                    const id = inc?.id || attrs?.id;
+                    const name = (attrs?.name || attrs?.league || '').toUpperCase();
+                    if (id && name) leagueById[id] = name;
+                  }
+                  if (type.includes('player') || attrs?.name) {
+                    const id = inc?.id || attrs?.id;
+                    const name = attrs?.name || attrs?.full_name || attrs?.display_name;
+                    const teamRaw = attrs?.team || attrs?.team_abbr || attrs?.team_name || attrs?.pro_team || null;
+                    if (id && name) {
+                      playersById[id] = name;
+                      if (teamRaw) teamsByPlayerId[id] = matchTeamAbbrev(teamRaw);
+                    }
                   }
                 }
 
                 const rows = [];
                 for (const d of data) {
                   const a = d.attributes || {};
-                  const stat = a.stat_type || a.stat_type_name || a.label || '';
+
+                  const leagueId = d.relationships?.league?.data?.id
+                    || d.relationships?.sport?.data?.id
+                    || a?.league_id;
+
+                  const leagueName = leagueId && leagueById[leagueId] ? leagueById[leagueId] : '';
+                  if (!/NFL/.test(leagueName)) continue;
+
+                  const stat = a.stat_type || a.stat_type_name || a.label || a.title || '';
                   const market = marketKey(stat);
                   if (!market) continue;
 
@@ -223,29 +246,23 @@ jobs:
                   let player = pid && playersById[pid] ? playersById[pid] : (a.player_name || a.name || a.title);
                   if (!player) continue;
 
+                  if (/[+&/]/.test(player)) continue; // drop combos
+
                   const line = toNum(a.line_score ?? a.value ?? a.projection ?? a.stat_value);
-                  if (line == null) continue;
+                  if (!isSaneLine(market, line)) continue;
 
-                  // Try to get team from known fields as well
-                  const rawTeam =
-                    a?.team ??
-                    a?.team_abbr ??
-                    a?.team_name ??
-                    a?.pro_team ??
-                    null;
-
+                  const rawTeam = a.team ?? a.team_abbr ?? a.team_name ?? a.pro_team ?? null;
                   const teamGuess = matchTeamAbbrev(rawTeam) || (pid ? teamsByPlayerId[pid] : null);
 
                   rows.push({
                     book: 'prizepicks',
                     player: normName(player),
-                    market,                  // Schema A
-                    line,                    // Schema A
-                    market_type: market,     // Schema B
-                    line_offered: line,      // Schema B
+                    market,
+                    line,
+                    market_type: market,
+                    line_offered: line,
                     over_odds: -110,
                     under_odds: -110,
-                    // enrichment placeholders; will be filled later if possible
                     team: teamGuess || null,
                     opponent: null,
                     kickoff: null,
@@ -258,7 +275,7 @@ jobs:
             return [];
           }
 
-          // -------- Underdog source --------
+          // -------- Underdog source (singles only, sanity bounds) --------
           async function fetchUnderdog() {
             const urls = [
               'https://api.underdogfantasy.com/beta/v3/over_under_lines?sport=nfl',
@@ -284,17 +301,12 @@ jobs:
                   let player = ln?.participant_name || players[ln?.participant_id] || ln?.player_name || ln?.over_under?.name;
                   if (!player) continue;
 
+                  if (/[+&/]/.test(player)) continue; // drop combos
+
                   const line = toNum(ln?.line ?? ln?.value ?? ln?.over_under?.line);
-                  if (line == null) continue;
+                  if (!isSaneLine(market, line)) continue;
 
-                  // attempt team from any exposed fields
-                  const rawTeam =
-                    ln?.team_abbr ||
-                    ln?.team ||
-                    ln?.participant_team ||
-                    ln?.over_under?.team ||
-                    null;
-
+                  const rawTeam = ln?.team_abbr || ln?.team || ln?.participant_team || ln?.over_under?.team || null;
                   const teamGuess = matchTeamAbbrev(rawTeam);
 
                   rows.push({
@@ -425,12 +437,10 @@ jobs:
             let all = dedupe([...pp, ...ud]);
             console.log('TOTAL parsed rows:', all.length);
 
-            // schedule enrichment
             const scheduleIndex = await fetchScheduleByWeek(WEEK).catch(() => ({}));
             console.log('Schedule index teams:', Object.keys(scheduleIndex).length);
             all = enrichWithSchedule(all, scheduleIndex);
 
-            // write debug sample
             try { fs.writeFileSync('debug.json', JSON.stringify({ sample: all.slice(0, 50) }, null, 2)); } catch {}
 
             if (!all.length) {
