@@ -2,11 +2,11 @@ name: No-API Pregame Props JSON
 
 on:
   schedule:
-    - cron: "0 */3 * * *"
+    - cron: "0 */3 * * *"   # runs every 3 hours
   workflow_dispatch:
     inputs:
       week:
-        description: "NFL week override optional"
+        description: "NFL week override (optional)"
         required: false
 
 jobs:
@@ -18,6 +18,7 @@ jobs:
         run: |
           test -n "${{ secrets.WEBHOOK_URL }}"   || (echo "WEBHOOK_URL missing" && exit 1)
           test -n "${{ secrets.WEBHOOK_TOKEN }}" || (echo "WEBHOOK_TOKEN missing" && exit 1)
+          test -n "${{ secrets.WEEK }}"          || (echo "WEEK missing" && exit 1)
           echo "Secrets present"
 
       - name: Setup Node
@@ -41,6 +42,7 @@ jobs:
             process.exit(1);
           }
 
+          // -------- helpers
           const wanted = {
             pass: ['pass yards','passyards','pass_yards','passing yards','pass yds'],
             rush: ['rush yards','rushyards','rush_yards','rushing yards','rush yds'],
@@ -69,6 +71,7 @@ jobs:
             return m ? parseFloat(m[0]) : null;
           };
 
+          // -------- PrizePicks
           async function fetchPrizePicks() {
             const urls = [
               'https://api.prizepicks.com/projections?league_id=7&per_page=1000',
@@ -111,8 +114,10 @@ jobs:
                   rows.push({
                     book: 'prizepicks',
                     player: normName(player),
-                    market,
-                    line,
+                    market,                  // Schema A
+                    line,                    // Schema A
+                    market_type: market,     // Schema B
+                    line_offered: line,      // Schema B
                     over_odds: -110,
                     under_odds: -110
                   });
@@ -123,6 +128,7 @@ jobs:
             return [];
           }
 
+          // -------- Underdog
           async function fetchUnderdog() {
             const urls = [
               'https://api.underdogfantasy.com/beta/v3/over_under_lines?sport=nfl',
@@ -156,6 +162,8 @@ jobs:
                     player: normName(player),
                     market,
                     line,
+                    market_type: market,
+                    line_offered: line,
                     over_odds: -110,
                     under_odds: -110
                   });
@@ -166,6 +174,7 @@ jobs:
             return [];
           }
 
+          // -------- dedupe & send
           function dedupe(rows) {
             const seen = new Set();
             const out = [];
@@ -179,26 +188,67 @@ jobs:
             return out;
           }
 
-          async function postChunk(rows, week, attempt = 1) {
+          async function postOnce(rows, label) {
             const res = await fetch(WEBHOOK_URL, {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
                 'x-webhook-token': WEBHOOK_TOKEN
               },
-              body: JSON.stringify({ week, rows })
+              body: JSON.stringify({ week: WEEK, rows })
             });
-
             const text = await res.text();
-            console.log(`POST ${rows.length} rows status ${res.status} body ${text.slice(0, 160)}`);
+            let json;
+            try { json = JSON.parse(text); } catch { json = { raw: text }; }
+            console.log(`POST ${label}: status ${res.status} body`, json);
+            return { status: res.status, body: json };
+          }
 
-            if ((res.status === 429 || res.status >= 500) && attempt < 3) {
-              const backoffMs = 500 * attempt * attempt;
-              await new Promise(r => setTimeout(r, backoffMs));
-              return postChunk(rows, week, attempt + 1);
+          async function determineSchema(sampleRow) {
+            const probeA = [{ ...sampleRow }];
+            console.log('Schema probe row (as sent):', probeA[0]);
+
+            const rA = await postOnce(probeA, 'schema A probe');
+            const wroteA = Number(rA.body?.wrote ?? -1);
+            if (rA.status === 200 && wroteA > 0) return 'A';
+
+            const probeB = [{ ...sampleRow }];
+            delete probeB[0].market;
+            delete probeB[0].line;
+
+            const rB = await postOnce(probeB, 'schema B probe');
+            const wroteB = Number(rB.body?.wrote ?? -1);
+            if (rB.status === 200 && wroteB > 0) return 'B';
+
+            return 'A';
+          }
+
+          async function postInChunks(rows, schema) {
+            const HARD_CAP = parseInt(process.env.HARD_CAP || '8000', 10);
+            const CHUNK    = parseInt(process.env.CHUNK_SIZE || '400', 10);
+
+            let all = rows;
+            if (all.length > HARD_CAP) {
+              all = all.slice(0, HARD_CAP);
+              console.log(`Capped rows at ${HARD_CAP} to avoid timeouts`);
             }
 
-            if (!res.ok) throw new Error(`Webhook error ${res.status}`);
+            const format = r => {
+              if (schema === 'B') {
+                const x = { ...r };
+                delete x.market;
+                delete x.line;
+                return x;
+              }
+              return r;
+            };
+
+            for (let i = 0; i < all.length; i += CHUNK) {
+              const part = all.slice(i, i + CHUNK).map(format);
+              const { status, body } = await postOnce(part, `chunk ${i/CHUNK + 1}`);
+              if (status !== 200) throw new Error(`Webhook error ${status}`);
+              await new Promise(r => setTimeout(r, 200));
+            }
           }
 
           (async () => {
@@ -211,27 +261,17 @@ jobs:
             let all = dedupe([...pp, ...ud]);
             console.log('TOTAL parsed rows:', all.length);
 
-            try {
-              fs.writeFileSync('debug.json', JSON.stringify({ sample: all.slice(0, 50) }, null, 2));
-            } catch {}
+            try { fs.writeFileSync('debug.json', JSON.stringify({ sample: all.slice(0, 50) }, null, 2)); } catch {}
 
             if (!all.length) {
               console.error('No props parsed from JSON sources');
               process.exit(0);
             }
 
-            const HARD_CAP = 8000;
-            if (all.length > HARD_CAP) {
-              all = all.slice(0, HARD_CAP);
-              console.log(`Capped rows at ${HARD_CAP} to avoid timeouts`);
-            }
+            const schema = await determineSchema(all[0]);
+            console.log('Using schema:', schema);
 
-            const CHUNK = 400;
-            for (let i = 0; i < all.length; i += CHUNK) {
-              const part = all.slice(i, i + CHUNK);
-              await postChunk(part, WEEK);
-              await new Promise(r => setTimeout(r, 200));
-            }
+            await postInChunks(all, schema);
 
             console.log('All chunks posted successfully');
           })();
