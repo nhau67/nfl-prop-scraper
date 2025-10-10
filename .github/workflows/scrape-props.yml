@@ -1,8 +1,8 @@
-name: No-API Pregame Props JSON
+name: No-API Pregame Props JSON (Full Game Only)
 
 on:
   schedule:
-    - cron: "0 */3 * * *"   # runs every 3 hours
+    - cron: "0 */3 * * *"   # every 3 hours
   workflow_dispatch:
     inputs:
       week:
@@ -37,8 +37,8 @@ jobs:
           const INPUT_WEEK    = process.env.INPUT_WEEK;
           const WEEK = parseInt(INPUT_WEEK || SECRET_WEEK || '6', 10);
 
-          const POST_TIMEOUT_MS = parseInt(process.env.POST_TIMEOUT_MS || '90000', 10); // 90s
-          let   CHUNK_SIZE      = parseInt(process.env.CHUNK_SIZE || '100', 10);       // start smaller
+          const POST_TIMEOUT_MS = parseInt(process.env.POST_TIMEOUT_MS || '90000', 10);
+          let   CHUNK_SIZE      = parseInt(process.env.CHUNK_SIZE || '100', 10);
           const HARD_CAP        = parseInt(process.env.HARD_CAP || '8000', 10);
 
           if (!WEBHOOK_URL || !WEBHOOK_TOKEN || !WEEK) {
@@ -83,11 +83,9 @@ jobs:
           };
           const TEAM_SET = new Set(Object.keys(TEAM_ALIASES));
 
-          // ---------- LIGHTWEIGHT FIX: per-player team overrides ----------
-          // Lowercased name key -> forced NFL team code (e.g., 'aaron rodgers': 'PIT')
+          // ---------- LIGHT OVERRIDE: player -> team ----------
           const TEAM_OVERRIDES = {
-            'aaron rodgers': 'PIT',
-            // add more here if needed
+            'aaron rodgers': 'PIT', // add any other one-offs here
           };
 
           // ---------- helpers ----------
@@ -102,11 +100,15 @@ jobs:
             return TEAM_SET.has(upper) ? upper : null;
           }
           const normName = s => String(s||'').trim()
-            .replace(/\s+(Jr\.|Sr\.|III|II|IV)$/i,'').replace(/\s+/g,' ')
-            .replace(/[’ˈ]/g,"'").replace(/\.(?=\s|$)/g,'');
+            .replace(/\s+(Jr\.|Sr\.|III|II|IV)$/i,'')
+            .replace(/\s+/g,' ')
+            .replace(/[’ˈ]/g,"'")
+            .replace(/\.(?=\s|$)/g,'');
 
           const toNum = x => { if (x==null) return null; const m=String(x).match(/-?\d+(\.\d+)?/); return m?parseFloat(m[0]):null; };
+          function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
 
+          // ---------- markets we keep ----------
           const wanted = {
             pass: ['pass yards','passing yards','pass yds','pass yard','pass_yards'],
             rush: ['rush yards','rushing yards','rush yds','rush yard','rush_yards'],
@@ -127,17 +129,28 @@ jobs:
             if (wanted.recs.some(s => t.includes(s))) return 'player_receptions';
             return null;
           }
-          function isSaneLine(market, line){
-            if (line == null || !isFinite(line)) return false;
-            switch(market){
-              case 'player_pass_yards': return line >= 50 && line <= 600;
-              case 'player_rush_yards': return line >= 1 && line <= 200;
-              case 'player_rec_yards':  return line >= 1 && line <= 250;
-              case 'player_receptions': return line >= 0.5 && line <= 15;
+
+          // ---------- FULL-GAME ONLY guards ----------
+          const PARTIAL_ALT_TOKENS = [
+            '1h','first half','2h','second half','q1','q2','q3','q4',
+            'first quarter','second quarter','third quarter','fourth quarter',
+            'alt','alternate','boost','special','flash','quick','promo'
+          ];
+          function looksPartialOrAlt(...bits){
+            const t = bits.filter(Boolean).join(' ').toLowerCase();
+            return PARTIAL_ALT_TOKENS.some(k => t.includes(k));
+          }
+          function halfStepOK(v){ return Math.abs(v * 2 - Math.round(v * 2)) < 1e-9; }
+          function fullGameFloorOK(market, v){
+            if (!Number.isFinite(v)) return false;
+            switch (market){
+              case 'player_pass_yards':  return v >= 125 && v <= 600;
+              case 'player_rush_yards':  return v >= 20  && v <= 250;
+              case 'player_rec_yards':   return v >= 12.5 && v <= 250 && halfStepOK(v);
+              case 'player_receptions':  return v >= 1.0 && v <= 15 && halfStepOK(v);
               default: return false;
             }
           }
-          function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
 
           // ---------- Roster (Sleeper) ----------
           async function fetchNflRoster(){
@@ -206,7 +219,7 @@ jobs:
             return {};
           }
 
-          // ---------- PrizePicks (NFL-only) ----------
+          // ---------- PrizePicks (NFL-only, full-game only) ----------
           async function fetchPrizePicks(){
             const urls=[
               'https://api.prizepicks.com/projections?league_id=7&per_page=1000',
@@ -253,8 +266,10 @@ jobs:
                   const leagueName = leagueId && leagueById[leagueId] ? leagueById[leagueId] : '';
                   if (!/NFL/.test(leagueName)) continue;
 
-                  const stat = a.stat_type || a.stat_type_name || a.label || a.title || '';
-                  const market = marketKey(stat);
+                  const statLabel = a.stat_type || a.stat_type_name || a.label || a.title || '';
+                  if (looksPartialOrAlt(statLabel, a?.title)) continue;   // FULL GAME ONLY
+
+                  const market = marketKey(statLabel);
                   if (!market) continue;
 
                   const pid = d.relationships?.new_player?.data?.id
@@ -267,7 +282,7 @@ jobs:
                   if (/[+&/]/.test(player)) continue; // drop combos
 
                   const line = toNum(a.line_score ?? a.value ?? a.projection ?? a.stat_value);
-                  if (!isSaneLine(market, line)) continue;
+                  if (!fullGameFloorOK(market, line)) continue;           // FULL GAME ONLY
 
                   const rawTeam = a.team ?? a.team_abbr ?? a.team_name ?? a.pro_team ?? null;
                   const teamGuess = matchTeamAbbrev(rawTeam) || (pid ? teamsByPlayerId[pid] : null);
@@ -288,7 +303,7 @@ jobs:
             return [];
           }
 
-          // ---------- Underdog (may be empty) ----------
+          // ---------- Underdog (NFL-only, full-game only) ----------
           async function fetchUnderdog(){
             const urls=[
               'https://api.underdogfantasy.com/beta/v3/over_under_lines?sport=nfl',
@@ -308,6 +323,8 @@ jobs:
                 const rows=[];
                 for (const ln of lines){
                   const statName = ln?.over_under?.stat_name || ln?.stat_name || ln?.label || '';
+                  if (looksPartialOrAlt(statName, ln?.over_under?.name)) continue; // FULL GAME ONLY
+
                   const market = marketKey(statName);
                   if (!market) continue;
 
@@ -316,7 +333,7 @@ jobs:
                   if (/[+&/]/.test(player)) continue;
 
                   const line = toNum(ln?.line ?? ln?.value ?? ln?.over_under?.line);
-                  if (!isSaneLine(market, line)) continue;
+                  if (!fullGameFloorOK(market, line)) continue; // FULL GAME ONLY
 
                   const rawTeam = ln?.team_abbr || ln?.team || ln?.participant_team || ln?.over_under?.team || null;
                   const teamGuess = matchTeamAbbrev(rawTeam);
@@ -364,7 +381,7 @@ jobs:
             return rows;
           }
 
-          // ---------- Apply per-player overrides & reattach schedule ----------
+          // ---------- Apply per-player overrides ----------
           function applyOverridesAndReschedule(row, scheduleIndex) {
             const k = keyName(row.player);
             const forcedTeam = TEAM_OVERRIDES[k];
@@ -382,7 +399,7 @@ jobs:
             return row;
           }
 
-          // ---------- Posting w/ timeout, retries, dynamic chunk ----------
+          // ---------- Posting ----------
           async function postWithTimeout(url, options, timeoutMs){
             const ac = new AbortController();
             const t = setTimeout(()=>ac.abort(), timeoutMs);
@@ -424,7 +441,6 @@ jobs:
               return r;
             };
 
-            // optional warm-up to avoid cold start hiccups
             try { await postOnce(all.slice(0,5).map(format), 'warm-up'); await sleep(300); } catch {}
 
             let i = 0, chunkIdx = 1;
@@ -454,7 +470,7 @@ jobs:
                   const old = chunkSize;
                   chunkSize = Math.max(minChunk, Math.floor(chunkSize/2));
                   console.log(`Halving chunk size ${old} -> ${chunkSize} due to status ${lastStatus}. Will retry chunk.`);
-                  continue; // retry same slice with smaller chunk
+                  continue;
                 } else {
                   throw new Error(`Webhook error ${lastStatus} on chunk ${chunkIdx}`);
                 }
@@ -503,9 +519,7 @@ jobs:
                 r.game_id  = sched.game_id;
               }
 
-              // NEW: apply Rodgers (and any future) overrides + reattach schedule
               applyOverridesAndReschedule(r, scheduleIndex);
-
               filtered.push(r);
             }
             console.log(`Roster+schedule validated rows: ${filtered.length} (dropped ${dropped})`);
@@ -513,7 +527,7 @@ jobs:
             try { fs.writeFileSync('debug.json', JSON.stringify({ sample: filtered.slice(0, 50) }, null, 2)); } catch {}
 
             if (!filtered.length){
-              console.error('No valid NFL props after roster+schedule filter');
+              console.error('No valid NFL full-game props after filters');
               process.exit(0);
             }
 
@@ -532,7 +546,7 @@ jobs:
           WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
           WEEK:          ${{ secrets.WEEK }}
           INPUT_WEEK:    ${{ github.event.inputs.week }}
-          CHUNK_SIZE: "100"          # stable sweet spot for your webhook
+          CHUNK_SIZE: "100"
           HARD_CAP: "8000"
           POST_TIMEOUT_MS: "90000"
         run: node scrape-props.js
