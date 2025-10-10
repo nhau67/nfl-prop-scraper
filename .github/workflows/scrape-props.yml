@@ -42,7 +42,7 @@ jobs:
             process.exit(1);
           }
 
-          // ---------- Team aliases (normalizer) ----------
+          // ---------- Team aliases ----------
           const TEAM_ALIASES = {
             ARI: ['ari','arizona','cardinals','arizona cardinals'],
             ATL: ['atl','atlanta','falcons','atlanta falcons'],
@@ -79,22 +79,14 @@ jobs:
           };
           const TEAM_SET = new Set(Object.keys(TEAM_ALIASES));
 
-          function normStr(s) {
-            return String(s || '')
-              .toLowerCase()
-              .replace(/[^a-z0-9\s]/g, ' ')
-              .replace(/\s+/g, ' ')
-              .trim();
-          }
-          function matchTeamAbbrev(maybe) {
-            const t = normStr(maybe);
-            if (!t) return null;
+          const normStr = s => String(s || '').toLowerCase().replace(/[^a-z0-9\s]/g,' ').replace(/\s+/g,' ').trim();
+          function matchTeamAbbrev(maybe){
+            const t = normStr(maybe); if(!t) return null;
             for (const [abbr, aliases] of Object.entries(TEAM_ALIASES)) {
               if (aliases.some(a => t === a || t.includes(a))) return abbr;
             }
             const upper = String(maybe || '').toUpperCase().trim();
-            if (TEAM_SET.has(upper)) return upper;
-            return null;
+            return TEAM_SET.has(upper) ? upper : null;
           }
 
           // -------- market helpers (strict) --------
@@ -109,7 +101,7 @@ jobs:
             'td','touchdown','interception','tackles','assists','kicking',
             'field goals','fg','pats','defense','sacks','passes defended'
           ];
-          function marketKey(name='') {
+          function marketKey(name=''){
             const t = String(name).toLowerCase();
             if (EXCLUDE_TOKENS.some(x => t.includes(x))) return null;
             if (wanted.pass.some(s => t.includes(s))) return 'player_pass_yards';
@@ -118,116 +110,101 @@ jobs:
             if (wanted.recs.some(s => t.includes(s))) return 'player_receptions';
             return null;
           }
-          function isSaneLine(market, line) {
+          function isSaneLine(market, line){
             if (line == null || !isFinite(line)) return false;
-            switch (market) {
-              case 'player_pass_yards':   return line >= 50 && line <= 600;
-              case 'player_rush_yards':   return line >= 1   && line <= 200;
-              case 'player_rec_yards':    return line >= 1   && line <= 250;
-              case 'player_receptions':   return line >= 0.5 && line <= 15;
+            switch(market){
+              case 'player_pass_yards': return line >= 50 && line <= 600;
+              case 'player_rush_yards': return line >= 1 && line <= 200;
+              case 'player_rec_yards':  return line >= 1 && line <= 250;
+              case 'player_receptions': return line >= 0.5 && line <= 15;
               default: return false;
             }
           }
-          const normName = s => String(s || '')
-            .trim()
-            .replace(/\s+(Jr\.|Sr\.|III|II|IV)$/i,'')
-            .replace(/\s+/g,' ')
-            .replace(/[’ˈ]/g,"'")
-            .replace(/\./g,''); // help with middle initials
-          const toNum = x => {
-            if (x == null) return null;
-            const m = String(x).match(/-?\d+(\.\d+)?/);
-            return m ? parseFloat(m[0]) : null;
-          };
+          const normName = s => String(s||'').trim()
+            .replace(/\s+(Jr\.|Sr\.|III|II|IV)$/i,'').replace(/\s+/g,' ')
+            .replace(/[’ˈ]/g,"'").replace(/\.(?=\s|$)/g,'');
+          const toNum = x => { if (x==null) return null; const m=String(x).match(/-?\d+(\.\d+)?/); return m?parseFloat(m[0]):null; };
           const keyName = s => normStr(String(s).replace(/[^a-z\s]/g,''));
 
           // ---------- Roster (Sleeper) ----------
-          // Build a map of real active NFL players: name_key -> {full, team}
-          async function fetchNflRoster() {
-            const url = 'https://api.sleeper.app/v1/players/nfl';
-            try {
-              const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-              if (!r.ok) return {};
-              const json = await r.json(); // big object: id -> player
+          async function fetchNflRoster(){
+            const url='https://api.sleeper.app/v1/players/nfl';
+            try{
+              const r = await fetch(url, { headers:{'User-Agent':'Mozilla/5.0'} });
+              if(!r.ok) return new Map();
+              const json = await r.json();
               const map = new Map();
-              let count = 0;
-              for (const pid in json) {
+              let count=0;
+              for (const pid in json){
                 const p = json[pid];
-                // Only active/rosterable offensive players
                 if (p?.sport !== 'nfl') continue;
                 const team = matchTeamAbbrev(p?.team);
                 if (!team) continue;
-                // Exclude defenses, kickers by position if present
                 if (['DEF','K'].includes(p?.position)) continue;
 
                 const names = new Set();
                 if (p?.full_name) names.add(normName(p.full_name));
                 if (p?.first_name && p?.last_name) names.add(normName(`${p.first_name} ${p.last_name}`));
                 if (p?.search_full_name) names.add(normName(p.search_full_name));
-                if (p?.last_name && p?.first_name) names.add(normName(`${p.last_name} ${p.first_name}`));
-                if (p?.fantasy_positions?.length) {
-                  // nothing extra, but kept for future aliases
-                }
-                for (const n of names) {
-                  const k = keyName(n);
-                  if (!k) continue;
-                  map.set(k, { full: n, team });
+                for (const n of names){
+                  const k = keyName(n); if (!k) continue;
+                  map.set(k, { full:n, team });
                 }
                 count++;
               }
               console.log('Roster loaded (Sleeper) players:', count, 'name keys:', map.size);
               return map;
-            } catch {
-              return new Map();
-            }
+            }catch{ return new Map(); }
           }
 
-          // ---------- ESPN scoreboard (schedule) ----------
-          async function fetchScheduleByWeek(week) {
-            const urls = [
+          // ---------- ESPN scoreboard ----------
+          function toISO(dateStr){
+            // normalize any ESPN date to full ISO with seconds 'Z'
+            try { return new Date(dateStr).toISOString(); } catch { return dateStr || null; }
+          }
+          async function fetchScheduleByWeek(week){
+            const urls=[
               'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard',
               `https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?week=${week}`
             ];
-            for (const url of urls) {
-              try {
-                const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-                if (!r.ok) continue;
+            for (const url of urls){
+              try{
+                const r = await fetch(url, { headers:{'User-Agent':'Mozilla/5.0'} });
+                if(!r.ok) continue;
                 const json = await r.json();
                 const events = json?.events || [];
-                if (!events.length) continue;
-
+                if(!events.length) continue;
                 const index = {};
-                for (const ev of events) {
-                  const comp = ev?.competitions?.[0];
-                  if (!comp) continue;
-                  const date = comp?.date;
+                for (const ev of events){
+                  const comp = ev?.competitions?.[0]; if(!comp) continue;
+                  const date = toISO(comp?.date);
                   const competitors = comp?.competitors || [];
                   if (competitors.length !== 2) continue;
-                  const home = competitors.find(c => c.homeAway === 'home') || competitors[0];
-                  const away = competitors.find(c => c.homeAway === 'away') || competitors[1];
+                  const home = competitors.find(c=>c.homeAway==='home') || competitors[0];
+                  const away = competitors.find(c=>c.homeAway==='away') || competitors[1];
                   const homeAbbr = (home?.team?.abbreviation || home?.team?.shortDisplayName || '').toUpperCase();
                   const awayAbbr = (away?.team?.abbreviation || away?.team?.shortDisplayName || '').toUpperCase();
-                  if (homeAbbr && awayAbbr) {
+                  if (homeAbbr && awayAbbr){
                     const gameId = `${awayAbbr}@${homeAbbr}-${(date || '').slice(0,10)}`;
                     index[homeAbbr] = { opponent: awayAbbr, kickoff: date, game_id: gameId };
                     index[awayAbbr] = { opponent: homeAbbr, kickoff: date, game_id: gameId };
                   }
                 }
                 if (Object.keys(index).length) return index;
-              } catch {}
+              }catch{}
             }
             return {};
           }
 
-          // ---------- PrizePicks (NFL-only, singles only) ----------
-          async function fetchPrizePicks() {
-            const urls = [
+          // ---------- PrizePicks (NFL-only) ----------
+          async function fetchPrizePicks(){
+            const urls=[
               'https://api.prizepicks.com/projections?league_id=7&per_page=1000',
               'https://api.prizepicks.com/projections?per_page=1000'
             ];
-            for (const url of urls) {
-              try {
-                const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+            for (const url of urls){
+              try{
+                const r = await fetch(url, { headers:{'User-Agent':'Mozilla/5.0'} });
                 if (!r.ok) continue;
                 const json = await r.json();
                 const data = json?.data || [];
@@ -237,27 +214,27 @@ jobs:
                 const playersById = {};
                 const teamsByPlayerId = {};
 
-                for (const inc of included) {
+                for (const inc of included){
                   const type = inc?.type?.toLowerCase?.() || '';
                   const attrs = inc?.attributes || {};
-                  if (type.includes('league') || attrs?.name) {
+                  if (type.includes('league') || attrs?.name){
                     const id = inc?.id || attrs?.id;
                     const name = (attrs?.name || attrs?.league || '').toUpperCase();
                     if (id && name) leagueById[id] = name;
                   }
-                  if (type.includes('player') || attrs?.name) {
+                  if (type.includes('player') || attrs?.name){
                     const id = inc?.id || attrs?.id;
                     const name = attrs?.name || attrs?.full_name || attrs?.display_name;
                     const teamRaw = attrs?.team || attrs?.team_abbr || attrs?.team_name || attrs?.pro_team || null;
-                    if (id && name) {
+                    if (id && name){
                       playersById[id] = name;
                       if (teamRaw) teamsByPlayerId[id] = matchTeamAbbrev(teamRaw);
                     }
                   }
                 }
 
-                const rows = [];
-                for (const d of data) {
+                const rows=[];
+                for (const d of data){
                   const a = d.attributes || {};
 
                   const leagueId = d.relationships?.league?.data?.id
@@ -277,7 +254,6 @@ jobs:
 
                   let player = pid && playersById[pid] ? playersById[pid] : (a.player_name || a.name || a.title);
                   if (!player) continue;
-
                   if (/[+&/]/.test(player)) continue; // drop combos
 
                   const line = toNum(a.line_score ?? a.value ?? a.projection ?? a.stat_value);
@@ -289,51 +265,45 @@ jobs:
                   rows.push({
                     book: 'prizepicks',
                     player: normName(player),
-                    market,
-                    line,
-                    market_type: market,
-                    line_offered: line,
-                    over_odds: -110,
-                    under_odds: -110,
+                    market, line,
+                    market_type: market, line_offered: line,
+                    over_odds: -110, under_odds: -110,
                     team: teamGuess || null,
-                    opponent: null,
-                    kickoff: null,
-                    game_id: null
+                    opponent: null, kickoff: null, game_id: null
                   });
                 }
                 if (rows.length) return rows;
-              } catch {}
+              }catch{}
             }
             return [];
           }
 
-          // ---------- Underdog (singles only) ----------
-          async function fetchUnderdog() {
-            const urls = [
+          // ---------- Underdog (keep, may be empty) ----------
+          async function fetchUnderdog(){
+            const urls=[
               'https://api.underdogfantasy.com/beta/v3/over_under_lines?sport=nfl',
               'https://api.underdogfantasy.com/beta/v3/over_under_lines'
             ];
-            for (const url of urls) {
-              try {
-                const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-                if (!r.ok) continue;
+            for (const url of urls){
+              try{
+                const r = await fetch(url, { headers:{'User-Agent':'Mozilla/5.0'} });
+                if(!r.ok) continue;
                 const json = await r.json();
                 const lines = json?.over_under_lines || json?.data || [];
                 const players = {};
-                if (json?.players) {
+                if (json?.players){
                   for (const p of json.players) players[p?.id] = p?.name || p?.full_name;
                 }
 
-                const rows = [];
-                for (const ln of lines) {
+                const rows=[];
+                for (const ln of lines){
                   const statName = ln?.over_under?.stat_name || ln?.stat_name || ln?.label || '';
                   const market = marketKey(statName);
                   if (!market) continue;
 
                   let player = ln?.participant_name || players[ln?.participant_id] || ln?.player_name || ln?.over_under?.name;
                   if (!player) continue;
-
-                  if (/[+&/]/.test(player)) continue; // drop combos
+                  if (/[+&/]/.test(player)) continue;
 
                   const line = toNum(ln?.line ?? ln?.value ?? ln?.over_under?.line);
                   if (!isSaneLine(market, line)) continue;
@@ -344,42 +314,36 @@ jobs:
                   rows.push({
                     book: 'underdog',
                     player: normName(player),
-                    market,
-                    line,
-                    market_type: market,
-                    line_offered: line,
-                    over_odds: -110,
-                    under_odds: -110,
+                    market, line,
+                    market_type: market, line_offered: line,
+                    over_odds: -110, under_odds: -110,
                     team: teamGuess || null,
-                    opponent: null,
-                    kickoff: null,
-                    game_id: null
+                    opponent: null, kickoff: null, game_id: null
                   });
                 }
                 if (rows.length) return rows;
-              } catch {}
+              }catch{}
             }
             return [];
           }
 
           // ---------- Dedupe ----------
-          function dedupe(rows) {
-            const seen = new Set();
-            const out = [];
-            for (const r of rows) {
+          function dedupe(rows){
+            const seen=new Set(), out=[];
+            for (const r of rows){
               const k = `${r.book}|${r.player}|${r.market}|${r.line}`.toLowerCase();
-              if (!seen.has(k)) { seen.add(k); out.push(r); }
+              if(!seen.has(k)){ seen.add(k); out.push(r); }
             }
             return out;
           }
 
-          // ---------- Enrichment (schedule) ----------
-          function enrichWithSchedule(rows, scheduleIndex) {
-            let filled = 0;
-            for (const r of rows) {
+          // ---------- Enrichment ----------
+          function enrichWithSchedule(rows, scheduleIndex){
+            let filled=0;
+            for (const r of rows){
               const team = r.team && r.team.toUpperCase();
               const sched = team ? scheduleIndex[team] : null;
-              if (sched) {
+              if (sched){
                 r.opponent = sched.opponent;
                 r.kickoff  = sched.kickoff;
                 r.game_id  = sched.game_id;
@@ -390,89 +354,149 @@ jobs:
             return rows;
           }
 
-          // ---------- Webhook posting ----------
-          async function postOnce(rows, label) {
-            const res = await fetch(WEBHOOK_URL, {
+          // ---------- Posting with timeout + dynamic chunk retries ----------
+          function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
+
+          async function postWithTimeout(url, options, timeoutMs){
+            const ac = new AbortController();
+            const t = setTimeout(()=>ac.abort(), timeoutMs);
+            try{
+              return await fetch(url, { ...options, signal: ac.signal });
+            } finally {
+              clearTimeout(t);
+            }
+          }
+
+          async function postOnce(rows, label, timeoutMs = 20000){
+            const res = await postWithTimeout(WEBHOOK_URL, {
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
                 'x-webhook-token': WEBHOOK_TOKEN
               },
               body: JSON.stringify({ week: WEEK, rows })
-            });
+            }, timeoutMs);
             const text = await res.text();
-            let json;
-            try { json = JSON.parse(text); } catch { json = { raw: text }; }
+            let json; try { json = JSON.parse(text); } catch { json = { raw: text }; }
             console.log(`POST ${label}: status ${res.status} body`, json);
             return { status: res.status, body: json };
           }
-          async function determineSchema(sampleRow) {
-            const probeA = [{ ...sampleRow }];
+
+          async function determineSchema(sampleRow){
+            const probeA=[{...sampleRow}];
             console.log('Schema probe row (as sent):', probeA[0]);
             const rA = await postOnce(probeA, 'schema A probe');
             const wroteA = Number(rA.body?.wrote ?? -1);
             if (rA.status === 200 && wroteA > 0) return 'A';
-            const probeB = [{ ...sampleRow }]; delete probeB[0].market; delete probeB[0].line;
+
+            const probeB=[{...sampleRow}]; delete probeB[0].market; delete probeB[0].line;
             const rB = await postOnce(probeB, 'schema B probe');
             const wroteB = Number(rB.body?.wrote ?? -1);
             if (rB.status === 200 && wroteB > 0) return 'B';
+
             return 'A';
           }
-          async function postInChunks(rows, schema) {
+
+          async function postInChunks(rows, schema){
             const HARD_CAP = parseInt(process.env.HARD_CAP || '8000', 10);
-            const CHUNK    = parseInt(process.env.CHUNK_SIZE || '400', 10);
+            let chunkSize = parseInt(process.env.CHUNK_SIZE || '400', 10);
+            const minChunk = 75; // don't go smaller than this
+
             let all = rows;
-            if (all.length > HARD_CAP) { all = all.slice(0, HARD_CAP); console.log(`Capped rows at ${HARD_CAP}`); }
+            if (all.length > HARD_CAP){
+              all = all.slice(0, HARD_CAP);
+              console.log(`Capped rows at ${HARD_CAP} to avoid timeouts`);
+            }
+
             const format = r => {
-              if (schema === 'B') { const x = { ...r }; delete x.market; delete x.line; return x; }
+              if (schema === 'B'){ const x = { ...r }; delete x.market; delete x.line; return x; }
               return r;
             };
-            for (let i = 0; i < all.length; i += CHUNK) {
-              const part = all.slice(i, i + CHUNK).map(format);
-              const { status } = await postOnce(part, `chunk ${i/CHUNK + 1}`);
-              if (status !== 200) throw new Error(`Webhook error ${status}`);
-              await new Promise(r => setTimeout(r, 200));
+
+            let i = 0, chunkIdx = 1;
+            while (i < all.length){
+              const part = all.slice(i, i + chunkSize).map(format);
+
+              // Try up to 3 attempts per chunk, backoff + shrink on 504/429/408/500+
+              let attempt = 1, ok = false, lastStatus = 0;
+              while (attempt <= 3 && !ok){
+                const label = `chunk ${chunkIdx} (n=${part.length}) attempt ${attempt}`;
+                try{
+                  const { status } = await postOnce(part, label, 25000); // 25s timeout per request
+                  lastStatus = status;
+                  if (status === 200){
+                    ok = true;
+                    break;
+                  }
+                }catch(e){
+                  console.log(`Error posting ${label}:`, e.message || String(e));
+                }
+
+                // If server/stalls: shrink and back off
+                if ([408,429,500,502,503,504].includes(lastStatus) || !lastStatus){
+                  await sleep(500 * attempt); // backoff
+                  attempt++;
+                }else{
+                  // Other 4xx -> don't retry endlessly
+                  break;
+                }
+              }
+
+              if (!ok){
+                // last try: halve chunk and retry once quickly
+                if (chunkSize > minChunk){
+                  const old = chunkSize;
+                  chunkSize = Math.max(minChunk, Math.floor(chunkSize/2));
+                  console.log(`Halving chunk size ${old} -> ${chunkSize} due to status ${lastStatus}. Will retry chunk.`);
+                  // don't advance i; just try again with smaller chunk
+                  continue;
+                }else{
+                  throw new Error(`Webhook error ${lastStatus} on chunk ${chunkIdx}`);
+                }
+              }
+
+              // advance
+              i += part.length;
+              chunkIdx++;
+              await sleep(150); // small pacing delay
             }
           }
 
           // ---------- Main ----------
           (async () => {
-            // 1) Load authoritative roster and schedule
+            // Roster + schedule first (filters noise)
             const [rosterMap, scheduleIndex] = await Promise.all([
-              fetchNflRoster().catch(() => new Map()),
-              fetchScheduleByWeek(WEEK).catch(() => ({})),
+              fetchNflRoster().catch(()=>new Map()),
+              fetchScheduleByWeek(WEEK).catch(()=>({}))
             ]);
             console.log('Schedule index teams:', Object.keys(scheduleIndex).length);
 
-            // 2) Pull props
+            // Sources
             const [pp, ud] = await Promise.all([
-              fetchPrizePicks().catch(() => []),
-              fetchUnderdog().catch(() => []),
+              fetchPrizePicks().catch(()=>[]),
+              fetchUnderdog().catch(()=>[])
             ]);
             console.log('PrizePicks rows (pre-filter):', pp.length);
             console.log('Underdog rows (pre-filter):', ud.length);
 
-            // 3) Merge, dedupe
             let all = dedupe([...pp, ...ud]);
             console.log('TOTAL parsed rows (pre-validate):', all.length);
 
-            // 4) Validate against roster + schedule
+            // Validate against roster + schedule
             const ALLOW_ONLY_SCHEDULED = true;
             const filtered = [];
             let dropped = 0;
-            for (const r of all) {
+            for (const r of all){
               const k = keyName(r.player);
               const rosterHit = rosterMap.get(k);
-              if (!rosterHit) { dropped++; continue; } // not a real active NFL player
-
-              // trust roster team over scraped guess
+              if (!rosterHit){ dropped++; continue; }
               const team = rosterHit.team;
               const sched = scheduleIndex[team];
-              if (ALLOW_ONLY_SCHEDULED && !sched) { dropped++; continue; } // no game this week
+              if (ALLOW_ONLY_SCHEDULED && !sched){ dropped++; continue; }
 
-              r.player  = rosterHit.full; // clean canonical name
+              r.player  = rosterHit.full;
               r.team    = team;
-              if (sched) {
+              if (sched){
                 r.opponent = sched.opponent;
                 r.kickoff  = sched.kickoff;
                 r.game_id  = sched.game_id;
@@ -481,18 +505,18 @@ jobs:
             }
             console.log(`Roster+schedule validated rows: ${filtered.length} (dropped ${dropped})`);
 
-            // 5) Debug sample
-            try { fs.writeFileSync('debug.json', JSON.stringify({ sample: filtered.slice(0, 50) }, null, 2)); } catch {}
+            try { fs.writeFileSync('debug.json', JSON.stringify({ sample: filtered.slice(0,50) }, null, 2)); } catch {}
 
-            if (!filtered.length) {
+            if (!filtered.length){
               console.error('No valid NFL props after roster+schedule filter');
               process.exit(0);
             }
 
-            // 6) Schema probe + posting
             const schema = await determineSchema(filtered[0]);
             console.log('Using schema:', schema);
+
             await postInChunks(filtered, schema);
+
             console.log('All chunks posted successfully');
           })();
           EOF
@@ -503,6 +527,9 @@ jobs:
           WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
           WEEK:          ${{ secrets.WEEK }}
           INPUT_WEEK:    ${{ github.event.inputs.week }}
+          # Optional tuning for testing:
+          # CHUNK_SIZE: "300"
+          # HARD_CAP: "6000"
         run: node scrape-props.js
 
       - name: Upload debug artifact
@@ -512,4 +539,3 @@ jobs:
           name: debug-json
           path: debug.json
           if-no-files-found: warn
-
