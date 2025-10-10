@@ -1,4 +1,4 @@
-name: No-API Pregame Props (Playwright)
+name: No-API Pregame Props (JSON sources)
 
 on:
   schedule:
@@ -22,192 +22,214 @@ jobs:
         with:
           node-version: 20
 
-      - name: Install Playwright (Chromium + deps)
-        run: |
-          npm init -y
-          npm i playwright
-          npx playwright install --with-deps chromium
-
-      - name: Write scraper
+      - name: Write fetcher (no browser)
         run: |
           cat > scrape-props.js <<'EOF'
-          const { chromium } = require('playwright');
+          // Node 20 has global fetch. No Playwright, no headless browser.
           const fs = require('fs');
 
           const WEBHOOK_URL   = process.env.WEBHOOK_URL;
           const WEBHOOK_TOKEN = process.env.WEBHOOK_TOKEN;
           const WEEK          = parseInt(process.env.WEEK || '6', 10);
 
-          // ---------- Helpers ----------
-          function marketKey(t=""){ t=t.toLowerCase();
-            if (t.includes('pass') && t.includes('yard')) return 'player_pass_yards';
-            if (t.includes('rush') && t.includes('yard')) return 'player_rush_yards';
-            if (t.includes('rec')  && t.includes('yard')) return 'player_rec_yards';
-            if (t.includes('reception'))                  return 'player_receptions';
+          if (!WEBHOOK_URL || !WEBHOOK_TOKEN || !WEEK) {
+            console.error('Missing env WEBHOOK_URL / WEBHOOK_TOKEN / WEEK');
+            process.exit(1);
+          }
+
+          // ----- Helpers -----
+          const wanted = {
+            pass: ['pass yards','passyards','pass_yards','passing yards','pass yds'],
+            rush: ['rush yards','rushyards','rush_yards','rushing yards','rush yds'],
+            recy: ['receiving yards','rec yards','rec_yards','rec yds'],
+            recs: ['receptions','recs','catches']
+          };
+
+          function marketKey(name='') {
+            const t = String(name).toLowerCase();
+            if (wanted.pass.some(s => t.includes(s))) return 'player_pass_yards';
+            if (wanted.rush.some(s => t.includes(s))) return 'player_rush_yards';
+            if (wanted.recy.some(s => t.includes(s))) return 'player_rec_yards';
+            if (wanted.recs.some(s => t.includes(s))) return 'player_receptions';
             return null;
           }
-          const normName = s => String(s||'').trim().replace(/\s+(Jr\.|Sr\.|III|II|IV)$/i,'').replace(/\s+/g,' ');
-          const toNum  = x => { const m=String(x||'').match(/-?\d+(\.\d+)?/); return m ? parseFloat(m[0]) : null; };
-          const toOdds = x => { const m=String(x||'').match(/[+\-]\d{3,}/);  return m ? parseInt(m[0])   : -110; };
+          const normName = s => String(s||'').trim()
+            .replace(/\s+(Jr\.|Sr\.|III|II|IV)$/i,'')
+            .replace(/\s+/g,' ')
+            .replace(/’/g,"'");
 
-          // Try several routes (your earlier artifact showed 404 on the .php path)
-          const CANDIDATE_URLS = [
-            'https://www.fantasypros.com/nfl/prop-bet-lines',
-            'https://www.fantasypros.com/nfl/odds/prop-bets',
-            'https://www.fantasypros.com/nfl/prop-bet-lines.php'
-          ];
+          const toNum  = x => {
+            if (x == null) return null;
+            const m = String(x).match(/-?\d+(\.\d+)?/);
+            return m ? parseFloat(m[0]) : null;
+          };
+          const toOdds = x => {
+            if (x == null) return -110;
+            const m = String(x).match(/[+\-]\d{3,}/);
+            return m ? parseInt(m[0]) : -110;
+          };
 
-          async function scrapeFantasyPros(page) {
-            // 1) Declarative rows (fast path)
-            const a1 = await page.$$eval('tr[data-player-name]', rows => rows.map(tr => ({
-              player: tr.getAttribute('data-player-name'),
-              prop:   tr.getAttribute('data-prop') || tr.getAttribute('data-prop-name') || '',
-              line:   tr.getAttribute('data-line'),
-              odds:   tr.getAttribute('data-odds') || '-110',
-              book:   tr.getAttribute('data-book') || 'Snapshot'
-            })));
-            if (a1 && a1.length) return a1;
-
-            // 2) Embedded Next.js boot data
-            const nextDataEl = await page.$('#__NEXT_DATA__');
-            if (nextDataEl) {
+          // ----- Source 1: PrizePicks (unofficial) -----
+          async function fetchPrizePicks() {
+            // NFL league IDs can vary; try common values
+            const urls = [
+              'https://api.prizepicks.com/projections?league_id=7&per_page=1000',
+              'https://api.prizepicks.com/projections?league_id=2&per_page=1000',
+              'https://api.prizepicks.com/projections?per_page=1000' // all leagues
+            ];
+            for (const url of urls) {
               try {
-                const json = JSON.parse(await nextDataEl.textContent());
-                const found = [];
-                const walk = (node) => {
-                  if (!node) return;
-                  if (Array.isArray(node)) { node.forEach(walk); return; }
-                  if (typeof node === 'object') {
-                    const keys = Object.keys(node);
-                    const hasPlayer = keys.some(k => /player|name/i.test(k));
-                    const hasLine   = keys.some(k => /line|lines|value|total|number/i.test(k));
-                    const hasMarket = keys.some(k => /prop|market|type/i.test(k));
-                    if (hasPlayer && hasLine && hasMarket) {
-                      const player = String(node.player?.name || node.player || node.name || '').trim();
-                      const prop   = String(node.market || node.prop || node.type || '').trim();
-                      const line   = node.line ?? node.value ?? node.total ?? null;
-                      const odds   = node.odds ?? node.price ?? node.american ?? -110;
-                      const book   = node.book || node.sportsbook || 'Snapshot';
-                      if (player && (prop || line!=null)) found.push({ player, prop, line, odds, book });
-                    }
-                    for (const k of keys) walk(node[k]);
-                  }
-                };
-                walk(json);
-                if (found.length) return found;
-              } catch {}
-            }
-
-            // 3) Last-resort: parse table text
-            const textRows = await page.$$eval('table tr', trs =>
-              trs.map(tr => {
-                const cells = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText||'').trim());
-                return cells.join(' | ');
-              }).filter(x => x && x.includes('|'))
-            );
-            return textRows.map(rowText => ({ rowText }));
-          }
-
-          async function tryUrl(URL) {
-            const browser = await chromium.launch({
-              headless: true,
-              args: ['--disable-blink-features=AutomationControlled']
-            });
-            const ctx = await browser.newContext({
-              userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125 Safari/537.36',
-              viewport: { width: 1440, height: 2400 },
-              locale: 'en-US',
-              timezoneId: 'America/New_York'
-            });
-            await ctx.addInitScript(() => {
-              Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            });
-
-            const page = await ctx.newPage();
-            const resp = await page.goto(URL, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => null);
-
-            // Detect obvious 404 by status or title content
-            const status = resp?.status?.() || 0;
-            const title  = (await page.title().catch(()=>'')) || '';
-            if (status === 404 || /404|Page Not Found/i.test(title)) {
-              await browser.close();
-              return { rows: [], status, title, url: URL, reason: '404' };
-            }
-
-            // Give content time to hydrate; coax lazy content
-            await Promise.race([
-              page.waitForSelector('tr[data-player-name]', { timeout: 20000 }),
-              page.waitForSelector('#__NEXT_DATA__',       { timeout: 20000 }),
-              page.waitForLoadState('networkidle',         { timeout: 20000 }),
-            ]).catch(()=>{});
-            for (let i=0; i<8; i++) { await page.mouse.wheel(0, 1400); await page.waitForTimeout(700); }
-
-            const rows = await scrapeFantasyPros(page);
-
-            if (!rows || rows.length === 0) {
-              try {
-                await page.screenshot({ path: `page.png`, fullPage: true });
-                fs.writeFileSync(`page.html`, await page.content());
-              } catch {}
-            }
-            await browser.close();
-            return { rows: rows || [], status, title, url: URL };
-          }
-
-          (async ()=>{
-            if(!WEBHOOK_URL||!WEBHOOK_TOKEN||!WEEK){
-              console.error('Missing env WEBHOOK_URL / WEBHOOK_TOKEN / WEEK');
-              process.exit(1);
-            }
-
-            let parsed = [];
-            let metaTried = [];
-
-            for (const url of CANDIDATE_URLS) {
-              const { rows, status, title } = await tryUrl(url);
-              metaTried.push({ url, status, title, count: rows.length });
-              console.log('Tried: ' + url + ' -> status=' + status + ' title="' + title + '" rows=' + rows.length);
-
-              // Parse immediately if anything came back
-              if (rows.length) {
-                for (const r of rows) {
-                  if (r.player) {
-                    const mt   = marketKey(r.prop || '');
-                    const line = toNum(r.line);
-                    const odds = toOdds(r.odds);
-                    const book = r.book || 'Snapshot';
-                    if (mt && line != null) parsed.push({
-                      player: normName(r.player),
-                      market_type: mt,
-                      line_offered: line,
-                      odds_american: odds,
-                      book
-                    });
-                  } else if (r.rowText) {
-                    const player = normName(r.rowText.split('|')[0] || '');
-                    const mt     = marketKey(r.rowText);
-                    const line   = toNum(r.rowText);
-                    const odds   = toOdds(r.rowText);
-                    const bm     = r.rowText.match(/DraftKings|FanDuel|BetMGM|Caesars|Bet365|PointsBet/i);
-                    const book   = bm ? bm[0] : 'Snapshot';
-                    if (player && mt && line != null) parsed.push({ player, market_type: mt, line_offered: line, odds_american: odds, book });
+                const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }});
+                if (!r.ok) continue;
+                const json = await r.json();
+                // Typical structure: json.data[], json.included[]; entries join via relationships
+                const data = json?.data || [];
+                const included = json?.included || [];
+                const playersById = {};
+                for (const inc of included) {
+                  if (inc.type === 'players' || inc.type === 'Player' || inc.attributes?.name) {
+                    const id = inc.id || inc.attributes?.id;
+                    const name = inc.attributes?.name || inc.attributes?.full_name || inc.attributes?.display_name;
+                    if (id && name) playersById[id] = name;
                   }
                 }
-                if (parsed.length) break; // good enough
+                const out = [];
+                for (const d of data) {
+                  const attr = d.attributes || {};
+                  const stat = attr?.stat_type || attr?.stat_type_name || attr?.label || '';
+                  const mk = marketKey(stat);
+                  if (!mk) continue;
+
+                  // Find player
+                  let playerName = null;
+                  const rel = d.relationships?.new_player || d.relationships?.player;
+                  const pid = rel?.data?.id || rel?.data?.player_id || attr?.player_id || d.attributes?.new_player_id;
+                  if (pid && playersById[pid]) playerName = playersById[pid];
+                  if (!playerName) {
+                    playerName = attr?.player_name || attr?.name || d?.attributes?.title || null;
+                  }
+                  if (!playerName) continue;
+
+                  const line = toNum(attr?.line_score || attr?.value || attr?.projection || attr?.stat_value);
+                  if (line == null) continue;
+
+                  out.push({
+                    player: normName(playerName),
+                    market_type: mk,
+                    line_offered: line,
+                    odds_american: -110,     // pick’em sites don’t expose odds; default vig
+                    book: 'PrizePicks'
+                  });
+                }
+                if (out.length) return out;
+              } catch (e) {
+                // keep trying next url
               }
             }
+            return [];
+          }
 
-            console.log('PARSED rows:', parsed.length);
-            if (!parsed.length) {
-              console.error('No props parsed after trying all URLs — uploading artifacts and exiting 0.');
-              console.log('Tried meta:', JSON.stringify(metaTried, null, 2));
-              process.exit(0); // keep cron alive
+          // ----- Source 2: Underdog Fantasy (unofficial) -----
+          async function fetchUnderdog() {
+            // Try multiple known shapes
+            const urls = [
+              'https://api.underdogfantasy.com/beta/v3/over_under_lines',
+              'https://api.underdogfantasy.com/beta/v3/over_under_lines?market=pickem',
+              'https://api.underdogfantasy.com/beta/v3/over_under_lines?sport=nfl'
+            ];
+            for (const url of urls) {
+              try {
+                const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }});
+                if (!r.ok) continue;
+                const json = await r.json();
+                const lines = json?.over_under_lines || json?.data || json?.lines || [];
+                const players = {};
+                // Sometimes player data is embedded elsewhere; try to collect
+                if (json?.players) {
+                  for (const p of json.players) {
+                    players[p?.id] = p?.name || p?.full_name;
+                  }
+                }
+                const out = [];
+                for (const ln of lines) {
+                  const statName =
+                    ln?.over_under?.stat_name ||
+                    ln?.stat_name ||
+                    ln?.label || '';
+                  const mk = marketKey(statName);
+                  if (!mk) continue;
+
+                  let player = ln?.participant_name || players[ln?.participant_id] || ln?.player_name;
+                  if (!player && ln?.over_under?.name) player = ln.over_under.name;
+                  if (!player) continue;
+
+                  const line =
+                    toNum(ln?.line) ??
+                    toNum(ln?.value) ??
+                    toNum(ln?.over_under?.line);
+
+                  if (line == null) continue;
+
+                  out.push({
+                    player: normName(player),
+                    market_type: mk,
+                    line_offered: line,
+                    odds_american: -110,
+                    book: 'Underdog'
+                  });
+                }
+                if (out.length) return out;
+              } catch (e) {
+                // try next url
+              }
+            }
+            return [];
+          }
+
+          (async () => {
+            const all = [];
+            const pp = await fetchPrizePicks().catch(()=>[]);
+            if (pp.length) {
+              console.log('PrizePicks rows:', pp.length);
+              all.push(...pp);
+            } else {
+              console.log('PrizePicks: no rows');
+            }
+
+            const ud = await fetchUnderdog().catch(()=>[]);
+            if (ud.length) {
+              console.log('Underdog rows:', ud.length);
+              all.push(...ud);
+            } else {
+              console.log('Underdog: no rows');
+            }
+
+            // De-dupe by player+market_type+line
+            const key = r => [r.player, r.market_type, r.line_offered].join('|').toLowerCase();
+            const uniq = [];
+            const seen = new Set();
+            for (const r of all) {
+              const k = key(r);
+              if (!seen.has(k)) { seen.add(k); uniq.push(r); }
+            }
+
+            console.log('TOTAL parsed rows:', uniq.length);
+
+            // Always save a debug sample
+            try { fs.writeFileSync('debug.json', JSON.stringify({ sample: uniq.slice(0, 30) }, null, 2)); } catch {}
+
+            if (!uniq.length) {
+              console.error('No props parsed from JSON sources.');
+              process.exit(0); // succeed so the cron keeps running; artifact is uploaded below
             }
 
             const res = await fetch(WEBHOOK_URL, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'X-Webhook-Token': WEBHOOK_TOKEN },
-              body: JSON.stringify({ week: WEEK, rows: parsed })
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Webhook-Token': WEBHOOK_TOKEN
+              },
+              body: JSON.stringify({ week: WEEK, rows: uniq })
             });
 
             const text = await res.text();
@@ -216,20 +238,18 @@ jobs:
           })();
           EOF
 
-      - name: Run scraper
+      - name: Run fetcher
         env:
           WEBHOOK_URL:   ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
           WEEK:          ${{ secrets.WEEK }}
         run: node scrape-props.js
 
-      - name: Upload artifacts if present
+      - name: Upload debug artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: debug-page
+          name: debug-json
           path: |
-            page.png
-            page.html
-          if-no-files-found: ignore
-
+            debug.json
+          if-no-files-found: warn
