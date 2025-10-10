@@ -38,6 +38,7 @@ jobs:
           const WEBHOOK_TOKEN = process.env.WEBHOOK_TOKEN;
           const WEEK          = parseInt(process.env.WEEK || '6', 10);
 
+          // ---------- Helpers ----------
           function marketKey(t=""){ t=t.toLowerCase();
             if (t.includes('pass') && t.includes('yard')) return 'player_pass_yards';
             if (t.includes('rush') && t.includes('yard')) return 'player_rush_yards';
@@ -47,10 +48,17 @@ jobs:
           }
           const normName = s => String(s||'').trim().replace(/\s+(Jr\.|Sr\.|III|II|IV)$/i,'').replace(/\s+/g,' ');
           const toNum  = x => { const m=String(x||'').match(/-?\d+(\.\d+)?/); return m ? parseFloat(m[0]) : null; };
-          const toOdds = x => { const m=String(x||'').match(/[+\-]\d{3,}/);  return m ? parseInt(m[0]) : -110; };
+          const toOdds = x => { const m=String(x||'').match(/[+\-]\d{3,}/);  return m ? parseInt(m[0])   : -110; };
+
+          // Try several routes (your earlier artifact showed 404 on the .php path)
+          const CANDIDATE_URLS = [
+            'https://www.fantasypros.com/nfl/prop-bet-lines',
+            'https://www.fantasypros.com/nfl/odds/prop-bets',
+            'https://www.fantasypros.com/nfl/prop-bet-lines.php'
+          ];
 
           async function scrapeFantasyPros(page) {
-            // 1) Try declarative row attributes
+            // 1) Declarative rows (fast path)
             const a1 = await page.$$eval('tr[data-player-name]', rows => rows.map(tr => ({
               player: tr.getAttribute('data-player-name'),
               prop:   tr.getAttribute('data-prop') || tr.getAttribute('data-prop-name') || '',
@@ -60,7 +68,7 @@ jobs:
             })));
             if (a1 && a1.length) return a1;
 
-            // 2) Try embedded Next.js boot data
+            // 2) Embedded Next.js boot data
             const nextDataEl = await page.$('#__NEXT_DATA__');
             if (nextDataEl) {
               try {
@@ -90,7 +98,7 @@ jobs:
               } catch {}
             }
 
-            // 3) Fallback: parse table text rows
+            // 3) Last-resort: parse table text
             const textRows = await page.$$eval('table tr', trs =>
               trs.map(tr => {
                 const cells = Array.from(tr.querySelectorAll('td')).map(td => (td.innerText||'').trim());
@@ -100,7 +108,7 @@ jobs:
             return textRows.map(rowText => ({ rowText }));
           }
 
-          async function scrapeOnce(URL){
+          async function tryUrl(URL) {
             const browser = await chromium.launch({
               headless: true,
               args: ['--disable-blink-features=AutomationControlled']
@@ -116,28 +124,34 @@ jobs:
             });
 
             const page = await ctx.newPage();
-            await page.goto(URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+            const resp = await page.goto(URL, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => null);
 
-            // Wait for any meaningful signal
+            // Detect obvious 404 by status or title content
+            const status = resp?.status?.() || 0;
+            const title  = (await page.title().catch(()=>'')) || '';
+            if (status === 404 || /404|Page Not Found/i.test(title)) {
+              await browser.close();
+              return { rows: [], status, title, url: URL, reason: '404' };
+            }
+
+            // Give content time to hydrate; coax lazy content
             await Promise.race([
               page.waitForSelector('tr[data-player-name]', { timeout: 20000 }),
               page.waitForSelector('#__NEXT_DATA__',       { timeout: 20000 }),
               page.waitForLoadState('networkidle',         { timeout: 20000 }),
             ]).catch(()=>{});
-
-            // Trigger lazy content
-            for (let i=0; i<6; i++) { await page.mouse.wheel(0, 1200); await page.waitForTimeout(800); }
+            for (let i=0; i<8; i++) { await page.mouse.wheel(0, 1400); await page.waitForTimeout(700); }
 
             const rows = await scrapeFantasyPros(page);
 
             if (!rows || rows.length === 0) {
               try {
-                await page.screenshot({ path: 'page.png', fullPage: true });
-                fs.writeFileSync('page.html', await page.content());
+                await page.screenshot({ path: `page.png`, fullPage: true });
+                fs.writeFileSync(`page.html`, await page.content());
               } catch {}
             }
             await browser.close();
-            return rows || [];
+            return { rows: rows || [], status, title, url: URL };
           }
 
           (async ()=>{
@@ -146,47 +160,48 @@ jobs:
               process.exit(1);
             }
 
-            const URL = 'https://www.fantasypros.com/nfl/prop-bet-lines.php';
+            let parsed = [];
+            let metaTried = [];
 
-            let rows = await scrapeOnce(URL);
-            console.log('SCRAPE attempt 1 rows:', rows.length);
-            if (rows.length < 5) {
-              await new Promise(r => setTimeout(r, 5000));
-              rows = await scrapeOnce(URL);
-              console.log('SCRAPE attempt 2 rows:', rows.length);
-            }
+            for (const url of CANDIDATE_URLS) {
+              const { rows, status, title } = await tryUrl(url);
+              metaTried.push({ url, status, title, count: rows.length });
+              console.log(\`Tried: \${url} → status=\${status} title="\${title}" rows=\${rows.length}\`);
 
-            const parsed = [];
-            for (const r of rows) {
-              if (r.player) {
-                const mt   = marketKey(r.prop || '');
-                const line = toNum(r.line);
-                const odds = toOdds(r.odds);
-                const book = r.book || 'Snapshot';
-                if (mt && line != null) parsed.push({
-                  player: normName(r.player),
-                  market_type: mt,
-                  line_offered: line,
-                  odds_american: odds,
-                  book
-                });
-              } else if (r.rowText) {
-                const player = normName(r.rowText.split('|')[0] || '');
-                const mt     = marketKey(r.rowText);
-                const line   = toNum(r.rowText);
-                const odds   = toOdds(r.rowText);
-                const bm     = r.rowText.match(/DraftKings|FanDuel|BetMGM|Caesars|Bet365|PointsBet/i);
-                const book   = bm ? bm[0] : 'Snapshot';
-                if (player && mt && line != null) parsed.push({
-                  player, market_type: mt, line_offered: line, odds_american: odds, book
-                });
+              // Parse immediately if anything came back
+              if (rows.length) {
+                for (const r of rows) {
+                  if (r.player) {
+                    const mt   = marketKey(r.prop || '');
+                    const line = toNum(r.line);
+                    const odds = toOdds(r.odds);
+                    const book = r.book || 'Snapshot';
+                    if (mt && line != null) parsed.push({
+                      player: normName(r.player),
+                      market_type: mt,
+                      line_offered: line,
+                      odds_american: odds,
+                      book
+                    });
+                  } else if (r.rowText) {
+                    const player = normName(r.rowText.split('|')[0] || '');
+                    const mt     = marketKey(r.rowText);
+                    const line   = toNum(r.rowText);
+                    const odds   = toOdds(r.rowText);
+                    const bm     = r.rowText.match(/DraftKings|FanDuel|BetMGM|Caesars|Bet365|PointsBet/i);
+                    const book   = bm ? bm[0] : 'Snapshot';
+                    if (player && mt && line != null) parsed.push({ player, market_type: mt, line_offered: line, odds_american: odds, book });
+                  }
+                }
+                if (parsed.length) break; // good enough
               }
             }
 
             console.log('PARSED rows:', parsed.length);
             if (!parsed.length) {
-              console.error('No props parsed after retries — uploading artifacts and exiting 0.');
-              process.exit(0); // treat as success so schedule keeps running
+              console.error('No props parsed after trying all URLs — uploading artifacts and exiting 0.');
+              console.log('Tried meta:', JSON.stringify(metaTried, null, 2));
+              process.exit(0); // keep cron alive
             }
 
             const res = await fetch(WEBHOOK_URL, {
