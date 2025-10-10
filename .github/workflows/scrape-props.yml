@@ -37,6 +37,10 @@ jobs:
           const INPUT_WEEK    = process.env.INPUT_WEEK;
           const WEEK = parseInt(INPUT_WEEK || SECRET_WEEK || '6', 10);
 
+          const POST_TIMEOUT_MS = parseInt(process.env.POST_TIMEOUT_MS || '90000', 10); // 90s
+          let   CHUNK_SIZE      = parseInt(process.env.CHUNK_SIZE || '100', 10);       // start smaller
+          const HARD_CAP        = parseInt(process.env.HARD_CAP || '8000', 10);
+
           if (!WEBHOOK_URL || !WEBHOOK_TOKEN || !WEEK) {
             console.error('Missing WEBHOOK_URL or WEBHOOK_TOKEN or WEEK');
             process.exit(1);
@@ -79,7 +83,16 @@ jobs:
           };
           const TEAM_SET = new Set(Object.keys(TEAM_ALIASES));
 
+          // ---------- LIGHTWEIGHT FIX: per-player team overrides ----------
+          // Lowercased name key -> forced NFL team code (e.g., 'aaron rodgers': 'PIT')
+          const TEAM_OVERRIDES = {
+            'aaron rodgers': 'PIT',
+            // add more here if needed
+          };
+
+          // ---------- helpers ----------
           const normStr = s => String(s || '').toLowerCase().replace(/[^a-z0-9\s]/g,' ').replace(/\s+/g,' ').trim();
+          const keyName = s => normStr(String(s).replace(/[^a-z\s]/g,''));
           function matchTeamAbbrev(maybe){
             const t = normStr(maybe); if(!t) return null;
             for (const [abbr, aliases] of Object.entries(TEAM_ALIASES)) {
@@ -88,8 +101,12 @@ jobs:
             const upper = String(maybe || '').toUpperCase().trim();
             return TEAM_SET.has(upper) ? upper : null;
           }
+          const normName = s => String(s||'').trim()
+            .replace(/\s+(Jr\.|Sr\.|III|II|IV)$/i,'').replace(/\s+/g,' ')
+            .replace(/[’ˈ]/g,"'").replace(/\.(?=\s|$)/g,'');
 
-          // -------- market helpers (strict) --------
+          const toNum = x => { if (x==null) return null; const m=String(x).match(/-?\d+(\.\d+)?/); return m?parseFloat(m[0]):null; };
+
           const wanted = {
             pass: ['pass yards','passing yards','pass yds','pass yard','pass_yards'],
             rush: ['rush yards','rushing yards','rush yds','rush yard','rush_yards'],
@@ -120,11 +137,7 @@ jobs:
               default: return false;
             }
           }
-          const normName = s => String(s||'').trim()
-            .replace(/\s+(Jr\.|Sr\.|III|II|IV)$/i,'').replace(/\s+/g,' ')
-            .replace(/[’ˈ]/g,"'").replace(/\.(?=\s|$)/g,'');
-          const toNum = x => { if (x==null) return null; const m=String(x).match(/-?\d+(\.\d+)?/); return m?parseFloat(m[0]):null; };
-          const keyName = s => normStr(String(s).replace(/[^a-z\s]/g,''));
+          function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
 
           // ---------- Roster (Sleeper) ----------
           async function fetchNflRoster(){
@@ -158,10 +171,7 @@ jobs:
           }
 
           // ---------- ESPN scoreboard ----------
-          function toISO(dateStr){
-            // normalize any ESPN date to full ISO with seconds 'Z'
-            try { return new Date(dateStr).toISOString(); } catch { return dateStr || null; }
-          }
+          const toISO = s => { try { return new Date(s).toISOString(); } catch { return s || null; } };
           async function fetchScheduleByWeek(week){
             const urls=[
               'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard',
@@ -278,7 +288,7 @@ jobs:
             return [];
           }
 
-          // ---------- Underdog (keep, may be empty) ----------
+          // ---------- Underdog (may be empty) ----------
           async function fetchUnderdog(){
             const urls=[
               'https://api.underdogfantasy.com/beta/v3/over_under_lines?sport=nfl',
@@ -354,124 +364,116 @@ jobs:
             return rows;
           }
 
-          // ---------- Posting with timeout + dynamic chunk retries ----------
-          function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
+          // ---------- Apply per-player overrides & reattach schedule ----------
+          function applyOverridesAndReschedule(row, scheduleIndex) {
+            const k = keyName(row.player);
+            const forcedTeam = TEAM_OVERRIDES[k];
+            if (forcedTeam) {
+              row.team = forcedTeam.toUpperCase();
+              const sched = scheduleIndex[row.team];
+              if (sched) {
+                row.opponent = sched.opponent;
+                row.kickoff  = sched.kickoff;
+                row.game_id  = sched.game_id;
+              } else {
+                row.opponent = null; row.kickoff = null; row.game_id = null;
+              }
+            }
+            return row;
+          }
 
+          // ---------- Posting w/ timeout, retries, dynamic chunk ----------
           async function postWithTimeout(url, options, timeoutMs){
             const ac = new AbortController();
             const t = setTimeout(()=>ac.abort(), timeoutMs);
-            try{
-              return await fetch(url, { ...options, signal: ac.signal });
-            } finally {
-              clearTimeout(t);
-            }
+            try{ return await fetch(url, { ...options, signal: ac.signal }); }
+            finally{ clearTimeout(t); }
           }
-
-          async function postOnce(rows, label, timeoutMs = 20000){
+          async function postOnce(rows, label, timeoutMs = POST_TIMEOUT_MS){
             const res = await postWithTimeout(WEBHOOK_URL, {
               method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-webhook-token': WEBHOOK_TOKEN
-              },
+              headers: { 'Content-Type': 'application/json', 'x-webhook-token': WEBHOOK_TOKEN },
               body: JSON.stringify({ week: WEEK, rows })
             }, timeoutMs);
             const text = await res.text();
-            let json; try { json = JSON.parse(text); } catch { json = { raw: text }; }
+            let json; try{ json = JSON.parse(text); } catch { json = { raw:text }; }
             console.log(`POST ${label}: status ${res.status} body`, json);
             return { status: res.status, body: json };
           }
-
           async function determineSchema(sampleRow){
             const probeA=[{...sampleRow}];
             console.log('Schema probe row (as sent):', probeA[0]);
             const rA = await postOnce(probeA, 'schema A probe');
             const wroteA = Number(rA.body?.wrote ?? -1);
             if (rA.status === 200 && wroteA > 0) return 'A';
-
             const probeB=[{...sampleRow}]; delete probeB[0].market; delete probeB[0].line;
             const rB = await postOnce(probeB, 'schema B probe');
             const wroteB = Number(rB.body?.wrote ?? -1);
             if (rB.status === 200 && wroteB > 0) return 'B';
-
             return 'A';
           }
-
           async function postInChunks(rows, schema){
-            const HARD_CAP = parseInt(process.env.HARD_CAP || '8000', 10);
-            let chunkSize = parseInt(process.env.CHUNK_SIZE || '400', 10);
-            const minChunk = 75; // don't go smaller than this
+            let chunkSize = CHUNK_SIZE;
+            const minChunk = 75;
 
             let all = rows;
-            if (all.length > HARD_CAP){
-              all = all.slice(0, HARD_CAP);
-              console.log(`Capped rows at ${HARD_CAP} to avoid timeouts`);
-            }
+            if (all.length > HARD_CAP){ all = all.slice(0, HARD_CAP); console.log(`Capped rows at ${HARD_CAP}`); }
 
             const format = r => {
               if (schema === 'B'){ const x = { ...r }; delete x.market; delete x.line; return x; }
               return r;
             };
 
+            // optional warm-up to avoid cold start hiccups
+            try { await postOnce(all.slice(0,5).map(format), 'warm-up'); await sleep(300); } catch {}
+
             let i = 0, chunkIdx = 1;
             while (i < all.length){
               const part = all.slice(i, i + chunkSize).map(format);
 
-              // Try up to 3 attempts per chunk, backoff + shrink on 504/429/408/500+
               let attempt = 1, ok = false, lastStatus = 0;
-              while (attempt <= 3 && !ok){
+              while (attempt <= 5 && !ok){
                 const label = `chunk ${chunkIdx} (n=${part.length}) attempt ${attempt}`;
                 try{
-                  const { status } = await postOnce(part, label, 25000); // 25s timeout per request
+                  const { status } = await postOnce(part, label);
                   lastStatus = status;
-                  if (status === 200){
-                    ok = true;
-                    break;
-                  }
+                  if (status === 200){ ok = true; break; }
                 }catch(e){
                   console.log(`Error posting ${label}:`, e.message || String(e));
                 }
-
-                // If server/stalls: shrink and back off
                 if ([408,429,500,502,503,504].includes(lastStatus) || !lastStatus){
-                  await sleep(500 * attempt); // backoff
+                  await sleep(850 * attempt);
                   attempt++;
                 }else{
-                  // Other 4xx -> don't retry endlessly
                   break;
                 }
               }
 
               if (!ok){
-                // last try: halve chunk and retry once quickly
                 if (chunkSize > minChunk){
                   const old = chunkSize;
                   chunkSize = Math.max(minChunk, Math.floor(chunkSize/2));
                   console.log(`Halving chunk size ${old} -> ${chunkSize} due to status ${lastStatus}. Will retry chunk.`);
-                  // don't advance i; just try again with smaller chunk
-                  continue;
-                }else{
+                  continue; // retry same slice with smaller chunk
+                } else {
                   throw new Error(`Webhook error ${lastStatus} on chunk ${chunkIdx}`);
                 }
               }
 
-              // advance
               i += part.length;
               chunkIdx++;
-              await sleep(150); // small pacing delay
+              await sleep(150);
             }
           }
 
           // ---------- Main ----------
           (async () => {
-            // Roster + schedule first (filters noise)
             const [rosterMap, scheduleIndex] = await Promise.all([
               fetchNflRoster().catch(()=>new Map()),
               fetchScheduleByWeek(WEEK).catch(()=>({}))
             ]);
             console.log('Schedule index teams:', Object.keys(scheduleIndex).length);
 
-            // Sources
             const [pp, ud] = await Promise.all([
               fetchPrizePicks().catch(()=>[]),
               fetchUnderdog().catch(()=>[])
@@ -482,7 +484,6 @@ jobs:
             let all = dedupe([...pp, ...ud]);
             console.log('TOTAL parsed rows (pre-validate):', all.length);
 
-            // Validate against roster + schedule
             const ALLOW_ONLY_SCHEDULED = true;
             const filtered = [];
             let dropped = 0;
@@ -501,11 +502,15 @@ jobs:
                 r.kickoff  = sched.kickoff;
                 r.game_id  = sched.game_id;
               }
+
+              // NEW: apply Rodgers (and any future) overrides + reattach schedule
+              applyOverridesAndReschedule(r, scheduleIndex);
+
               filtered.push(r);
             }
             console.log(`Roster+schedule validated rows: ${filtered.length} (dropped ${dropped})`);
 
-            try { fs.writeFileSync('debug.json', JSON.stringify({ sample: filtered.slice(0,50) }, null, 2)); } catch {}
+            try { fs.writeFileSync('debug.json', JSON.stringify({ sample: filtered.slice(0, 50) }, null, 2)); } catch {}
 
             if (!filtered.length){
               console.error('No valid NFL props after roster+schedule filter');
@@ -527,9 +532,9 @@ jobs:
           WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
           WEEK:          ${{ secrets.WEEK }}
           INPUT_WEEK:    ${{ github.event.inputs.week }}
-          # Optional tuning for testing:
-          # CHUNK_SIZE: "300"
-          # HARD_CAP: "6000"
+          CHUNK_SIZE: "100"          # stable sweet spot for your webhook
+          HARD_CAP: "8000"
+          POST_TIMEOUT_MS: "90000"
         run: node scrape-props.js
 
       - name: Upload debug artifact
