@@ -1,6 +1,8 @@
 name: weather-recon
 on:
   workflow_dispatch:
+  push:
+    branches: [claude/weather-bot-status-1pmv27]
 
 jobs:
   recon:
