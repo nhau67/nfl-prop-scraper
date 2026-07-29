@@ -1,0 +1,12 @@
+name: weather-recon
+on:
+  workflow_dispatch:
+
+jobs:
+  recon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reconstruct weather night from public data
+        run: python3 .github/scripts/weather_recon.py
