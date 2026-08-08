@@ -35,8 +35,9 @@ backstop, but the safe habit is to store it in `~/.kalshi/`.
 
 ## Usage
 
-**1. Find the exact bracket ticker.** Kalshi's per-bracket suffixes aren't
-guessable, so list the event first:
+**1. Find the exact bracket ticker.** Kalshi's per-bracket suffixes are not
+documented publicly and the tickers below are **illustrative placeholders** —
+do not paste them blind. List the event and read the real ones:
 
 ```bash
 python3 kalshi_trade.py --list --event KXFEDDECISION-26SEP
@@ -45,10 +46,29 @@ python3 kalshi_trade.py --list --event KXFEDDECISION-26SEP
 ```
 TICKER                                   YES        NO      VOL  TITLE
 ----------------------------------------------------------------------------
-KXFEDDECISION-26SEP-H25                  36c       65c   412000  Hike 25 bps
-KXFEDDECISION-26SEP-C25                   2c       99c    38000  Cut 25 bps
-...
+KXFEDDECISION-26SEP-<...>                36c       65c   412000  Hike 25bps
+KXFEDDECISION-26SEP-<...>                64c       37c   380000  Fed maintains rate
+KXFEDDECISION-26SEP-<...>                 2c       99c    38000  Cut 25bps
 ```
+
+Take the row titled **Hike 25bps** and buy **NO**.
+
+### Why not the "Fed maintains rate" contract?
+
+It is a penny cheaper (64¢ YES) and looks like the same bet. It isn't:
+
+| Position | Wins if |
+| --- | --- |
+| **NO on "Hike 25bps" @ 65¢** | hold **or** cut **or** a hike larger than 25bps |
+| YES on "Fed maintains" @ 64¢ | hold, and only hold |
+
+One cent buys roughly three cents of extra winning states (cut ~2%, larger hike
+~1%). The cut leg is the one that matters: with payrolls contracting, the live
+tail risk is the Fed easing, not tightening.
+
+Also note `KXFED-26SEP` ("Fed funds rate after September meeting") is a
+**different series** — numeric brackets on the rate level, not the decision.
+Don't confuse the two.
 
 **2. Dry run.** Prints the exact request body, sends nothing:
 
